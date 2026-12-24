@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SkyDive · DeepSeek 实时语音</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">
+          <svg viewBox="0 0 48 48" width="38" height="38" fill="none">
+            <path d="M24 4c7 8 13 14 13 23a13 13 0 1 1-26 0C11 18 17 12 24 4Z" stroke="url(#g1)" stroke-width="2.4"/>
+            <path d="M17 29c3 3 11 3 14 0M18 24c2-2 4-2 6 0s4 2 6 0" stroke="#7de3ff" stroke-width="2.2" stroke-linecap="round"/>
+            <defs><linearGradient id="g1" x1="11" y1="4" x2="37" y2="40"><stop stop-color="#46d5ff"/><stop offset="1" stop-color="#7b6cff"/></linearGradient></defs>
+          </svg>
+        </div>
+        <div>
+          <h1>SkyDive <span>DeepSeek</span></h1>
+          <p>实时全双工中文语音助手</p>
+        </div>
+      </div>
+      <div class="model-badges">
+        <span class="badge badge-model" id="badgeModel">连接中…</span>
+        <span class="badge" id="badgeAsr">本地 ASR</span>
+        <span class="badge" id="badgeTts">本地 TTS</span>
+        <span class="badge badge-conn" id="badgeConn">● 未连接</span>
+      </div>
+    </header>
+
+    <main>
+      <section class="stage">
+        <div class="chat" id="chat" aria-live="polite">
+          <div class="welcome" id="welcome">
+            <div class="welcome-orb"><span></span></div>
+            <h2>开口就行，我在听。</h2>
+            <p>点击下方麦克风开始对话。你可以随时插话打断，也可以在我说到一半时直接改口。</p>
+            <div class="suggestions">
+              <button class="suggestion" data-text="先用一句话介绍一下你能做什么。">先介绍一下你能做什么</button>
+              <button class="suggestion" data-text="看一下我的屏幕，告诉我屏幕上最主要的内容是什么。">看看我的屏幕</button>
+              <button class="suggestion" data-text="启动一个 15 秒的演示任务，开始后你继续陪我聊天，我中途会打断你。">演示“边说边做”</button>
+              <button class="suggestion" data-text="现在后台任务进度怎么样？">查询后台进度</button>
+            </div>
+            <p class="welcome-small">当前版本：本地实时语音 + DeepSeek 对话 + 可打断 + 后台演示任务 + 屏幕共享与鼠标键盘控制（在右侧开启）。</p>
+          </div>
+        </div>
+
+        <div class="voicebar">
+          <button id="micBtn" class="mic-btn" title="开启/暂停麦克风">
+            <svg id="micIcon" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/>
+            </svg>
+            <span class="mic-label" id="micLabel">开始对话</span>
+          </button>
+          <button id="pttBtn" class="ptt-btn" type="button" title="按住不放，说完松开。绕过自动语音检测，适合麦克风音量较小或自动检测不灵敏时使用。">按住说话</button>
+          <div class="voice-info">
+            <div class="state-line">
+              <span class="dot" id="stateDot"></span>
+              <span id="stateText">点击“开始对话”，允许使用麦克风</span>
+              <select id="micSelect" class="mic-select" title="选择麦克风输入设备" aria-label="选择麦克风输入设备">
+                <option value="default">系统默认麦克风</option>
+              </select>
+              <span class="vad-readout" id="vadReadout"></span>
+            </div>
+            <div class="caption" id="liveCaption">正在输入的语音会实时显示在这里…</div>
+            <canvas id="wave" width="680" height="42" aria-hidden="true"></canvas>
+          </div>
+          <button id="stopBtn" class="ghost stop-btn" title="打断当前回答">■ 打断</button>
+        </div>
+
+        <form class="composer" id="composer">
+          <input id="textInput" type="text" autocomplete="off" placeholder="也可以打字，例如：启动一个 15 秒的演示任务，然后陪我说说话" />
+          <button type="submit" class="send-btn">发送</button>
+          <button type="button" id="demoBtn" class="ghost">演示边说边做</button>
+          <button type="button" id="resetBtn" class="ghost">新会话</button>
+        </form>
+        <div class="metrics" id="metrics">等待连接…</div>
+      </section>
+
+      <aside class="sidebar">
+        <div class="side-head">
+          <h2>屏幕共享</h2>
+          <span class="task-count" id="screenStatus">未开启</span>
+        </div>
+        <p class="hint">开启后，模型会在每次回答前收到当前主屏截图（截图会发送给 DeepSeek）。只有勾选“允许操作”后，它才会移动/点击鼠标和键盘。</p>
+        <div class="screen-actions">
+          <button id="shareBtn" class="ghost screen-btn" type="button">共享屏幕</button>
+          <label class="check-label" for="allowInput"><input id="allowInput" type="checkbox" /> 允许 AI 操作鼠标/键盘</label>
+        </div>
+        <div class="screen-preview" id="screenPreview">
+          <img id="screenImg" alt="最近一帧屏幕预览" />
+          <span class="screen-empty" id="screenEmpty">尚未共享屏幕</span>
+          <i class="screen-marker" id="screenMarker"></i>
+        </div>
+        <div class="screen-meta" id="screenMeta">截图仅在本机采集；开启共享后会发送给 DeepSeek 模型。</div>
+        <div class="side-divider"></div>
+
+        <div class="side-head">
+          <h2>后台任务</h2>
+          <span class="task-count" id="taskCount">0 个运行中</span>
+        </div>
+        <p class="hint">后台任务和语音对话是两条独立的通道。任务执行时，你依然可以随时打断、追问或改口。</p>
+        <div id="tasks" class="tasks">
+          <div class="tasks-empty">
+            <div class="empty-icon">◌</div>
+            暂无后台任务<br /><small>试试说：“启动一个 15 秒的演示任务”</small>
+          </div>
+        </div>
+
+        <div class="side-section">
+          <h3>怎么测试</h3>
+          <ol class="tips">
+            <li><b>打断：</b>等我开始说话后，直接开口说“停一下”或改口提新要求。</li>
+            <li><b>边说边做：</b>让我启动一个演示任务，在任务进度走动时继续和我聊天。</li>
+            <li><b>查询进度：</b>问“进度怎么样了”，我会先查真实任务状态再回答。</li>
+            <li><b>建议戴耳机测试</b>；外放也可以，桌面端会启用回声消除防止自打断。</li>
+            <li><b>没反应？</b>检查上方输入设备是否选成了没有声音的耳机；换一个麦克风，或按住“按住说话”说完松开（绕过自动检测）。</li>
+            <li><b>屏幕操作：</b>点右侧“共享屏幕”，需要鼠标操作时再勾选“允许 AI 操作鼠标/键盘”，然后说“看一下屏幕，帮我点一下……”。</li>
+          </ol>
+        </div>
+
+        <div class="side-section pipeline">
+          <h3>实时链路</h3>
+          <div class="pipe-row"><span>耳朵</span><b>本地流式 ASR</b><i>草稿 + 最终校正</i></div>
+          <div class="pipe-arrow">↓</div>
+          <div class="pipe-row"><span>大脑</span><b>DeepSeek</b><i>流式回答 + 工具调用</i></div>
+          <div class="pipe-arrow">↓</div>
+          <div class="pipe-row"><span>嘴巴</span><b>本地流式 TTS</b><i>可随时打断</i></div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <div class="toast" id="toast" role="status"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

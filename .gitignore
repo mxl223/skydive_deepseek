@@ -1,0 +1,32 @@
+# secrets
+.env
+.env.*
+!.env.example
+
+# python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# local models and data
+models/
+data/
+logs/
+*.wav
+*.pcm
+*.log
+
+# node / electron
+node_modules/
+dist/
+out/
+release/
+
+# misc
+.DS_Store
+Thumbs.db
+
+# local source snapshots before risky UI changes
+backups/

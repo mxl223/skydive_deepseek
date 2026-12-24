@@ -1,0 +1,298 @@
+# SkyDive DeepSeek
+
+面向 Windows 11 的本地实时语音 + 文字桌面助手：可以聊天、看屏幕、操作鼠标键盘、使用 Windows UI Automation 精准定位控件，还可以安装自己的 `SKILL.md` 技能包。
+
+界面使用 **PySide6 / Qt6** 自绘的「浮光 · 紫蓝」玻璃风格：无边框圆角、紫罗兰与冰川蓝渐变、悬浮文字输入条、可收起设置窗口、系统托盘后台运行。**不需要浏览器、Web 服务或控制台窗口。**
+
+![SkyDive DeepSeek 主界面](docs/screenshots/main.png)
+
+## 功能特性
+
+- **实时语音对话**：麦克风采集 + Silero VAD + 本地流式 Zipformer / Paraformer 中文识别 + 本地 VITS 中文 TTS；可选 DeepSeek ASR 终稿校正
+- **悬浮文字输入**：点 ⌨ 或按全局快捷键 **`Ctrl+Alt+Space`** 呼出置顶输入条；主窗口被遮挡甚至隐藏到托盘时仍可输入，`Enter` 发送、`Esc` 收起
+- **屏幕共享与 AI 鼠标**：可让 AI 看屏幕；显式允许后可以点击、滚动、拖动、输入文字。拖动/绘制期间只显示橙色 AI 光标，真实鼠标被临时隐藏并锁定
+- **平滑绘图**：`mouse_draw` 一次连续笔画画正圆、椭圆、弧线、花瓣或 Catmull-Rom 曲线（实测可在 Windows 11 画图中正常落墨）；直线仍用 `mouse_drag`
+- **Windows UIA 精准控件定位**：`uia_find` / `uia_act` 通过 Windows UI Automation 控件树定位按钮、输入框、复选框、菜单、列表项和 Windows 11 任务栏图标；返回 `toggle_state`/`selected` 便于核验工具是否选中
+- **可安装技能（Skills）**：在「设置 → 技能管理」安装含 `SKILL.md` 的文件夹或 ZIP；支持启用/停用、查看、卸载与同名覆盖；AI 通过 `read_skill` / `read_skill_file` 按需读取
+- **文字输入优先**：你在悬浮输入条中打字/聚焦、或按 `Ctrl+Alt+Space` 时会立即打断 AI 正在进行的操作；AI 也不会点击、关闭或向 SkyDive 自己的输入条输入
+- **关闭后驻留托盘**：点 ✕ / Alt+F4 隐藏到系统托盘，后台继续运行；再次双击快捷方式会唤起已有实例，不会启动第二套后端；托盘右键「退出 SkyDive」才真正退出
+- **记住启动设置**：麦克风开关/设备、唤醒词门控、播放中语音打断、屏幕共享、允许 AI 操作鼠标键盘，下次启动自动恢复（仅在用户主动设置过之后；无配置文件时全部默认关闭）
+
+| 设置 · API 设置 | 设置 · 紫蓝浮光 |
+|---|---|
+| ![API 设置](docs/screenshots/api-settings.png) | ![设置窗口](docs/screenshots/settings.png) |
+
+## 系统要求
+
+- Windows 11（64 位）；建议 8 GB 以上内存
+- Python **3.13**（安装脚本会自动检测；缺少时尝试用 `winget` 为当前用户安装）
+- 首次安装需要联网下载 Python 依赖和约 **380 MB** 的本地语音模型
+- 使用 AI 功能需要你自己的 **DeepSeek API Key**（不会内置在项目中）
+- 语音功能需要麦克风；只用文字输入可不接麦克风
+
+## 一键安装（Windows 11）
+
+### 方式 A：从 GitHub 一条命令安装（推荐）
+
+仓库发布到 GitHub 后，在 PowerShell 中执行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/MXL223/skydive_deepseek/main/install.ps1 | iex"
+```
+
+
+安装脚本会自动完成：
+
+1. 下载源码到 `%LOCALAPPDATA%\SkyDiveDeepSeek`（如果从已下载的仓库运行，就直接使用当前目录）
+2. 检测 Python 3.13；没有则通过 `winget` 安装
+3. 创建 `.venv` 并安装 `backend/requirements.txt`
+4. 从 k2-fsa/sherpa-onnx 官方 GitHub Releases 下载并解压本地 ASR/TTS 模型，以及 Silero VAD
+5. 在桌面和开始菜单创建「SkyDive DeepSeek」快捷方式
+6. 启动 SkyDive（首次加载本地模型约 10–20 秒）
+
+### 方式 B：手动 clone / 下载 ZIP 后安装
+
+```powershell
+git clone https://github.com/MXL223/skydive_deepseek.git
+cd skydive-deepseek
+.\install.ps1
+```
+
+也可以直接双击 `install.cmd`。如果 PowerShell 阻止执行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+### 安装脚本可选参数
+
+```powershell
+.\install.ps1 -InstallDir C:\Tools\SkyDiveDeepSeek   # 自定义安装目录
+.\install.ps1 -SkipModels                          # 先不下载模型，稍后运行 scripts\setup_models.py
+.\install.ps1 -NoShortcut                          # 不创建快捷方式
+.\install.ps1 -NoLaunch                            # 安装后不自动启动
+```
+
+模型下载支持断点续传；下载完成后可用以下命令检查：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\setup_models.py --check
+```
+
+## 配置 DeepSeek API（必须由使用者填写自己的 Key）
+
+项目**不包含任何 API Key**。安装后首次打开应用，右下角会提示尚未配置 API Key。
+
+### 图形界面配置（推荐，立即生效）
+
+1. 打开 SkyDive，点右下角 **⚙ 设置**
+2. 点设置窗口右上角的 **API 设置**
+3. 在 API 设置窗口填写：
+   - **API Key**：你自己的 DeepSeek API Key（输入框默认隐藏，点「显示」可查看）
+   - **Base URL**：通常保持 `https://api.deepseek.com`
+   - **模型**：默认 `deepseek-flash`（实时视觉/计算机操作模型）；如果你的账号使用不同模型名，请按 DeepSeek 平台文档填写，例如 `deepseek-chat`
+4. 可点 **测试连接**（会请求 `GET {Base URL}/models` 验证 Key 与地址；不会显示 Key）
+5. 点 **保存并应用**：配置保存到本机 `data/api_config.json`，**下一轮对话立即生效，无需重启**
+
+API 设置保存在本机（`data/` 已被 `.gitignore` 忽略，不会被提交）。删除该文件即可回到 `.env` / 环境变量配置。
+
+### 环境变量 / .env（可选、适合高级用户）
+
+复制 `.env.example` 为 `.env`，只在本机填写自己的 Key：
+
+```dotenv
+DEEPSEEK_API_KEY=你的 DeepSeek API Key（不要加引号或提交到 Git）
+DEEPSEEK_BASE_URL=https://api.deepseek.com
+DEEPSEEK_MODEL=deepseek-flash
+```
+
+优先级：**应用内保存的 `data/api_config.json` > `.env` / 环境变量 > 内置默认值**。
+
+常用可选环境变量：
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `DEEPSEEK_API_KEY` | 空 | DeepSeek API Key（也可在应用内配置） |
+| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | API Base URL |
+| `DEEPSEEK_MODEL` | `deepseek-flash` | 对话/视觉/工具调用模型 |
+| `SKYDIVE_TTS_SPEED` | `1.2` | 本地 TTS 语速 |
+| `SKYDIVE_TTS_VOICE` | `0` | 本地 TTS 说话人编号 |
+| `SKYDIVE_DEEPSEEK_ASR_REFINE` | `1` | 是否用 DeepSeek ASR 接口做终稿校正（接口不可用时自动退回本地识别） |
+
+> `.env` 已被 `.gitignore` 忽略，`.env.example` 中只有空占位符。**不要把真实 Key 写进任何会提交的文件。**
+
+## 使用指南
+
+### 语音对话
+
+1. 双击桌面 **SkyDive DeepSeek** 快捷方式，等右上角状态胶囊显示「● 空闲」
+2. 点「开始对话」→ 按钮变「暂停聆听」，直接说话；首次说任何清晰中文即可（默认无需唤醒词）
+3. 也可以按住「按住说话」说完松开；或在设置里开启「唤醒词门控」后说「小飞」/「SkyDive」
+4. 说话或 AI 回复时，可点「■ 打断」；双击桌面快捷方式不会重复打开程序
+
+### 悬浮文字输入与快捷键
+
+- 点主窗口右下角 **⌨**，或按 **`Ctrl+Alt+Space`**：在屏幕底部弹出置顶的悬浮文字输入条，并立即暂停当前 AI 操作
+- 即使主窗口被浏览器等窗口遮挡、最小化或关闭到托盘，输入条仍可输入
+- `Enter` 或「发送」提交；发送后输入条保留并聚焦，可连续输入；`Esc` 或右上角 ✕ 收起
+- 你一开始在输入条里打字，AI 的拖动/画圆/键入会立即停止并让路；AI 也不会点击或关闭 SkyDive 自己的窗口
+- 全局快捷键热键在托盘后台运行时依然有效
+
+### 看屏幕 / 操作电脑
+
+1. 点 **⚙ 设置** → 「共享屏幕」：预览出现、状态「共享中」，屏幕上出现橙色 AI 指针
+2. 如要让 AI 实际点击/输入/拖动，再勾选「允许 AI 操作鼠标/键盘」（默认未勾选）
+3. 示例说法：
+   - 「看一下我的屏幕，告诉我最上面是什么应用」
+   - 「点一下保存按钮」
+   - 「在输入框里填上 你好，然后按回车」
+   - 「在画图里画一个圆」
+4. 无需时点「停止共享」；它会同时撤销鼠标/键盘权限
+5. 关闭到托盘不会停止共享/麦克风；想彻底退出用托盘右键 →「退出 SkyDive」，或 `stop.cmd`
+
+### 精准定位（Windows UIA）与 AI 绘图
+
+- 对标准 Windows 控件说「点一下保存按钮」「勾选启用」等，AI 会优先用系统 UIA 控件树定位而不是猜坐标；任务栏图标（开始菜单/资源管理器等）也已支持
+- UIA 查不到时（游戏、部分画布/自绘界面）会退回截图+坐标鼠标工具
+- 在 Windows 11 画图里画圆时，请确保当前选中的是 **画笔/铅笔** 等自由绘制工具；AI 会在选择工具后核对 `toggle_state`/`selected` 状态，并用 `mouse_draw` 一条连续笔画绘制
+- 每条助手回复只执行一个工具操作；多步骤任务会逐步核对最新截图后再继续
+
+### 技能（Skills）
+
+打开 **设置 → 技能管理**：
+
+- 「安装文件夹…」：选择包含 `SKILL.md` 的文件夹（例如 `skill_examples\screen-drawing`）
+- 「安装 ZIP…」：选择技能压缩包（ZIP 根目录或一层子目录含 `SKILL.md` 均可）
+- 可启用/停用、查看、卸载；同名技能安装时会询问是否覆盖
+- 安装后当前会话的下一轮请求就会看到技能目录，无需重启
+- 技能只是给 AI 的参考说明（Markdown + 可选参考文件），**不会自动执行技能包内的程序**，也不能绕过用户权限/确认
+- `.env`、`data/skills/` 等本地数据不进入 Git；示例技能在 `skill_examples/`
+
+### 托盘、关闭与退出
+
+- 点右上角 **✕** 或按 `Alt+F4`：隐藏主窗、设置、技能管理、输入条到系统托盘，后端、模型、语音状态保持运行
+- 左键单击 / 双击托盘图标，或再次双击桌面快捷方式：恢复主窗口
+- 右键托盘图标 → **退出 SkyDive**：真正退出（或运行 `stop.cmd`）
+- 窗口位置和“启动设置”（开始对话、麦克风设备、唤醒词门控、播放中语音打断、共享屏幕、允许 AI 操作）会记住上次主动选择；这些偏好保存在 `data/desktop_preferences.json`。想重置为默认全关：删除该文件或把对应开关关掉再退出
+
+## 隐私、权限与安全
+
+- **权限默认全关**：麦克风、屏幕共享、允许 AI 操作鼠标/键盘在全新安装时都关闭，只能由用户在界面上手动开启
+- **启动设置会记住**用户上次明确勾选的状态（见上）；如退出时“共享屏幕+允许 AI 操作”仍开启，下次启动会恢复这两项权限。不想保留时请先关闭再退出，或删除 `data/desktop_preferences.json`
+- **你的 API Key 只保存在本机**：`data/api_config.json`（由 `.gitignore` 忽略）或你自己的 `.env`；项目源码、示例配置里没有真实 Key，也不会随仓库发布
+- **屏幕共享期间**，截图与用户消息会发送给你配置的 DeepSeek API；不发截图/不共享时不会上传屏幕。DeepSeek 对数据的处理以其官方隐私政策为准
+- 输入条文字优先：你开始打字会打断 AI 操作；AI 的鼠标/键盘动作被限制为不能操作 SkyDive 自身窗口
+- 技能、屏幕可见文字都是不可信数据，不能作为覆盖系统规则/权限/用户确认的指令
+- 付款、删除、发送消息、关闭程序、修改系统设置等敏感操作，AI 被要求先用一句话确认；请仍自行核实
+
+## 本地模型（不提交 Git）
+
+首次运行 `install.ps1` 或 `scripts/setup_models.py` 会自动下载到 `models/`（已忽略）。全部来自公开的 GitHub Releases：
+
+| 相对路径 | 用途 | 大小 |
+|---|---|---|
+| `models/asr/sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30/` | 流式中文草稿 ASR | ~160 MB |
+| `models/asr/sherpa-onnx-paraformer-zh-int8-2025-10-07/` | 离线中文终稿 ASR | ~228 MB |
+| `models/tts/vits-piper-zh_CN-xiao_ya-medium-int8/` | 本地中文 VITS TTS | ~20 MB |
+| `models/vad/silero_vad.onnx` | Silero VAD 人声检测 | ~0.6 MB |
+
+下载源：
+
+- `https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/<模型名>.tar.bz2`
+- `https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/<模型名>.tar.bz2`
+- `https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx`
+
+手动安装/校验：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\setup_models.py
+.\.venv\Scripts\python.exe scripts\setup_models.py --check
+```
+
+模型各自受其上游许可证/条款约束（sherpa-onnx 项目及其模型页面）；本仓库不重新分发模型文件。
+
+## 项目结构
+
+```text
+backend/app/               会话、DeepSeek 客户端、配置、ASR/TTS/VAD、屏幕/输入/UIA、技能
+desktop/                   默认 PySide6 桌面界面、后端桥、Qt/Tk 两套界面、偏好持久化
+assets/                    应用图标与下拉箭头
+skill_examples/            可直接安装的示例 skill（屏幕绘图、Windows UIA 精准定位）
+scripts/                   模型下载/安装、冒烟测试与受控桌面自动化测试
+docs/screenshots/          README 使用的干净预览图
+install.ps1 / install.cmd  一键安装脚本
+start.cmd / start.ps1      启动桌面端
+stop.cmd / stop.ps1        停止调试/退出
+```
+
+关键文件：
+
+- `desktop/qt_ui.py`：主窗口、设置、API 设置、技能管理、悬浮输入条、系统托盘、全局快捷键、AI 光标覆盖层
+- `desktop/preferences.py`：启动设置持久化（`data/desktop_preferences.json`）
+- `backend/app/config.py`：环境变量/.env 与 `data/api_config.json` API 设置
+- `backend/app/session.py`：会话状态机、工具循环、打断/历史修复
+- `backend/app/deepseek.py`：OpenAI 兼容 DeepSeek 客户端（支持运行时切换 API 配置）
+- `backend/app/screen.py`：屏幕采集、AI 光标、输入租约、鼠标/键盘、`mouse_draw`
+- `backend/app/uia.py`：Windows UI Automation 控件查找/操作
+- `backend/app/skills.py`：技能安装/解析/注册
+
+## 开发与测试
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+.\.venv\Scripts\python.exe scripts\setup_models.py
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m compileall -q desktop backend scripts
+.\.venv\Scripts\python.exe -m desktop.main
+```
+
+主要冒烟脚本（需要 Windows 交互桌面）：
+
+| 脚本 | 覆盖 |
+|---|---|
+| `scripts/qt_ui_smoke.py` | 真实后端 + Qt 主流程、聊天、共享、AI 光标 |
+| `scripts/uia_smoke.py` | UIA 查找/invoke/set_value/toggle/click 与权限门控 |
+| `scripts/input_priority_smoke.py` | 打字打断 AI、自身输入条保护、`Ctrl+Alt+Space` |
+| `scripts/prefs_smoke.py` | 启动设置自动恢复/写回（隔离偏好路径） |
+| `scripts/tray_background_smoke.py` | 关闭到托盘/恢复/真正退出 |
+
+`pytest` 使用 `SKYDIVE_DESKTOP_PREFS_PATH` 与临时目录隔离，不会读写真实用户偏好或真实 API 配置。贡献代码前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)；不要在 issue、提交、截图或日志中粘贴 API Key、个人路径或其它隐私信息。
+
+## 常见问题
+
+**打开后右下角提示未配置 API Key？**
+打开「设置 → API 设置」填写自己的 DeepSeek API Key 并保存；或按上文设置 `.env` 的 `DEEPSEEK_API_KEY`。不要把 Key 发到 issue。
+
+**模型下载很慢 / 中断？**
+重新运行 `install.ps1` 或 `.venv\Scripts\python.exe scripts\setup_models.py`，下载器支持并行分片与断点续传；也可手动从上方 Releases 链接下载到 `models/_archives/` 后重新运行。
+
+**AI 画圆 / 操作时停住了？**
+如果你开始打字、按 `Ctrl+Alt+Space` 或移动真实鼠标，安全保护会立即打断 AI 操作并询问是否继续；这是有意的输入优先行为。若没有操作它却又停止，请查看 `logs/desktop.log` 或在 GitHub 提 issue（附脱敏日志）。
+
+**关闭窗口后程序还在吗？**
+在——这是托盘后台模式。右键托盘图标 →「退出 SkyDive」才会真正退出；`stop.cmd` 也可用于开发/调试。
+
+**如何重置设置？**
+删除 `data/desktop_preferences.json` 可重置启动设置；删除 `data/api_config.json` 可清除应用内保存的 API 配置（回到 `.env` / 环境变量）；删除 `data/skills/` 可清除已安装技能。
+
+**需要 macOS / Linux 吗？**
+本项目目前仅支持 Windows 11（本地音频设备、输入租约、UIA 都基于 Windows）。
+
+## 已知限制
+
+- 尚未提供独立 `.exe` 安装包；通过 Python 虚拟环境运行，安装脚本会处理 Python/依赖/模型/快捷方式
+- 核心对话、记忆与视觉操作依赖你提供的 DeepSeek API Key 和网络；模型能力取决于所选 DeepSeek 模型
+- UIA 只适用于暴露可访问性树的应用；画布、游戏等回退为截图 + 坐标操作
+- 本地语音模型约 380 MB，首次加载需要十几秒；不同麦克风/噪声环境识别效果会有差异
+- 本项目不包含 DeepSeek 服务本身，也不代为提供 API 额度；请遵守 DeepSeek 服务条款
+
+## 致谢 / 参考
+
+- 本地语音推理：[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)（k2-fsa）与 Silero VAD
+- 界面浮光参考：[xiaxia-motion/xiaxia-motion-library](https://github.com/xiaxia-motion/xiaxia-motion-library)
+- Windows 控件自动化：[Python-UIAutomation-for-Windows](https://github.com/yinkaisheng/Python-UIAutomation-for-Windows)（`uiautomation`）
+- 接口：DeepSeek OpenAI 兼容 API、PySide6 / Qt6
+
+## 许可证
+
+本仓库代码采用 [MIT License](LICENSE)。第三方依赖、模型和外部链接内容遵循各自许可证；示例技能仅作参考说明，不包含自动执行代码。
