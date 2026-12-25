@@ -162,6 +162,9 @@ async def test_begin_speech_keeps_current_ai_turn_and_audio_running():
         def __init__(self):
             self.clear_calls = 0
 
+        def is_playing(self):
+            return False
+
         def clear(self):
             self.clear_calls += 1
 
