@@ -142,3 +142,48 @@ def test_backend_pause_and_resume_forward_to_player_and_session():
     assert b.player.calls == ["pause"] and b.session.calls == ["pause"]
     b._resume_after_user_input()
     assert b.player.calls == ["pause", "resume"] and b.session.calls == ["pause", "resume"]
+
+
+async def test_user_speech_begin_marks_speaking_without_cancelling_turn():
+    async def send(_event):
+        pass
+
+    s = Session(send=send, deepseek=object(), tts=None, tasks=TaskManager(), screen=None)
+    assert s.user_speaking is False
+    await s.handle_event({"type": "user_speech_begin"})
+    assert s.user_speaking is True
+    # No turn was cancelled and no pending cancel state leaked.
+    assert s._turn is None and s._cancelling is False
+    await s.tasks.shutdown()
+
+
+async def test_begin_speech_keeps_current_ai_turn_and_audio_running():
+    class FakePlayer:
+        def __init__(self):
+            self.clear_calls = 0
+
+        def clear(self):
+            self.clear_calls += 1
+
+    class FakeSession:
+        def __init__(self):
+            self.exchange = []
+            self.user_speaking = False
+
+        async def handle_event(self, event):
+            self.exchange.append(dict(event))
+            if event.get("type") == "user_speech_begin":
+                self.user_speaking = True
+
+    b = DesktopBackend()
+    b.asr = None
+    b.player = FakePlayer()
+    b.session = FakeSession()
+    b.speech_active = False
+    b.ptt_active = False
+    b.pre_roll = []
+    await b._begin_speech()
+    assert b.player.clear_calls == 0
+    assert b.session.exchange == [{"type": "user_speech_begin"}]
+    assert b.session.user_speaking is True
+    assert b.speech_active is True

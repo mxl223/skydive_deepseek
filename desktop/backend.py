@@ -746,10 +746,12 @@ class DesktopBackend:
         self.metrics.update(first_audio_ms=None, asr_final_ms=None, audio_ms=None, refine_ms=0,
                             speech_end_sent_at=None, speech_ended_at=None)
         self._pending_audio_start = None
-        if self.player is not None:
-            self.player.clear()
         if self.session is not None:
-            await self.session.handle_event({"type": "speech_start"})
+            # Speaking must not cancel or pause the AI. The current task keeps running
+            # (mouse/TTS continue) until the final transcript is judged to be a real
+            # command; only then on_user_utterance replaces the turn. Background chatter
+            # and the AI's own voice are ignored after DeepSeek's judgment.
+            await self.session.handle_event({"type": "user_speech_begin"})
         self._emit({"type": "speech_started"})
         for frame in self.pre_roll:
             await self._feed_asr((frame * 32767).astype("<i2").tobytes())

@@ -1459,15 +1459,21 @@ class SkillsWindow(QWidget):
 
 
 class FloatingTranscriptWindow(QWidget):
-    """Compact single-line live caption: latest user/AI exchange, auto-hides when done."""
+    """Polished one-line live caption: one latest message only, auto-hides after speech."""
 
     visibilityChanged = Signal(bool)
-    USER_STYLE = ("background: rgba(29,95,142,180); color:#c7f2ff; border-radius:9px;"
-                  " padding:3px 9px;")
-    AI_STYLE = ("background: rgba(83,61,148,185); color:#f0e8ff; border-radius:9px;"
-                " padding:3px 9px;")
-    MUTED_STYLE = ("background: rgba(73,78,107,135); color:#b0b5d2; border-radius:9px;"
-                   " padding:3px 9px;")
+    USER_PILL = ("background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 rgba(17,62,104,238),"
+                 " stop:1 rgba(32,88,130,228)); border:1px solid rgba(102,207,255,105); border-radius:15px;")
+    AI_PILL = ("background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 rgba(55,38,104,240),"
+               " stop:1 rgba(96,64,153,230)); border:1px solid rgba(202,179,255,110); border-radius:15px;")
+    MUTED_PILL = ("background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 rgba(55,59,82,220),"
+                  " stop:1 rgba(73,78,103,200)); border:1px solid rgba(147,156,192,70); border-radius:15px;")
+    BADGE_STYLES = {
+        "user": "background: rgba(126,215,255,235); color:#062437; border-radius:9px; font-weight:700;",
+        "ai": "background: rgba(205,186,255,235); color:#1c1239; border-radius:9px; font-weight:700;",
+        "muted": "background: rgba(152,158,184,200); color:#1c2130; border-radius:9px; font-weight:700;",
+    }
+    TEXT_COLORS = {"user": "#d9f5ff", "ai": "#f5edff", "muted": "#c3c8df"}
 
     def __init__(self, app: "SkyDiveWindow") -> None:
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
@@ -1477,40 +1483,55 @@ class FloatingTranscriptWindow(QWidget):
         self.setWindowFlag(Qt.WindowDoesNotAcceptFocus, True)
         self.setWindowTitle("SkyDive 实时字幕")
         self.setWindowIcon(QIcon(str(ROOT / "assets" / "skydive.ico")))
-        self.setFixedSize(720, 54)
+        self.setFixedSize(680, 56)
         self._placed = False
-        self._user_text = ""
-        self._ai_text = ""
-        self._user_role = "user"
+        self._message = ""
+        self._role = "user"  # user / ai / muted
         self._assistant_turn_id = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(5, 5, 5, 5)
-        self.bar = StageFrame()
-        self.bar.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        outer.addWidget(self.bar)
-        row = QHBoxLayout(self.bar)
-        row.setContentsMargins(16, 4, 16, 4)
-        row.setSpacing(8)
-        font = QFont(FONT)
-        font.setPixelSize(12)
-        self.user_label = QLabel()
-        self.ai_label = QLabel()
-        for lab in (self.user_label, self.ai_label):
-            lab.setFont(font)
-            lab.setWordWrap(False)
-            lab.setTextFormat(Qt.PlainText)
-            lab.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
-            lab.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-            lab.setFixedHeight(30)
-            lab.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-            row.addWidget(lab)
-        row.addStretch(1)
-        # Available width inside window margins + bar layout margins + label gap.
-        self._avail = self.width() - 10 - 32 - 8
+        self.stage = StageFrame()
+        outer.addWidget(self.stage)
+        self.pill = QFrame()
+        self.pill.setObjectName("captionPill")
+        pill_layout = QVBoxLayout(self.stage)
+        pill_layout.setContentsMargins(3, 3, 3, 3)
+        pill_layout.addWidget(self.pill)
+        row = QHBoxLayout(self.pill)
+        row.setContentsMargins(12, 3, 16, 3)
+        row.setSpacing(10)
+        self.badge = QLabel("你")
+        self.badge.setAlignment(Qt.AlignCenter)
+        self.badge.setFixedSize(32, 24)
+        badge_font = QFont(FONT)
+        badge_font.setPixelSize(11)
+        badge_font.setWeight(QFont.DemiBold)
+        self.badge.setFont(badge_font)
+        row.addWidget(self.badge)
+        self.message_label = QLabel("")
+        self.message_label.setWordWrap(False)
+        self.message_label.setTextFormat(Qt.PlainText)
+        self.message_label.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+        self.message_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        msg_font = QFont(FONT)
+        msg_font.setPixelSize(13)
+        msg_font.setWeight(QFont.Medium)
+        self.message_label.setFont(msg_font)
+        row.addWidget(self.message_label, 1)
+        # small decorative accent at the far right (pure paint, keeps the single-line look)
+        self.accent = QLabel("●")
+        self.accent.setAlignment(Qt.AlignCenter)
+        self.accent.setFixedWidth(12)
+        accent_font = QFont(FONT)
+        accent_font.setPixelSize(9)
+        self.accent.setFont(accent_font)
+        row.addWidget(self.accent)
+        self._text_width = self.width() - 10 - 6 - 12 - 16 - 32 - 10 - 12 - 10
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self._maybe_hide)
+        self._render()
         self.hide()
 
     def mousePressEvent(self, event) -> None:
@@ -1523,37 +1544,30 @@ class FloatingTranscriptWindow(QWidget):
         super().mousePressEvent(event)
 
     def _render(self) -> None:
-        user = self._user_text.strip()
-        ai = self._ai_text.strip()
-        fm = QFontMetrics(self.user_label.font())
-        avail = max(80, int(self._avail))
-        self.user_label.setStyleSheet(self.MUTED_STYLE if self._user_role == "muted" else self.USER_STYLE)
-        self.ai_label.setStyleSheet(self.AI_STYLE)
-        if user and ai:
-            user_natural = fm.horizontalAdvance(user) + 26
-            user_width = max(110, min(user_natural, int(avail * 0.44)))
-            user_width = min(user_width, max(80, avail - 160))
-            ai_width = max(120, avail - user_width)
-            self.user_label.setFixedWidth(user_width)
-            self.ai_label.setFixedWidth(ai_width)
-            self.user_label.setText(fm.elidedText(user, Qt.ElideRight, max(20, user_width - 18)))
-            self.ai_label.setText(fm.elidedText(ai, Qt.ElideRight, max(20, ai_width - 18)))
-            self.user_label.show()
-            self.ai_label.show()
-        elif user:
-            self.user_label.setFixedWidth(avail)
-            self.user_label.setText(fm.elidedText(user, Qt.ElideRight, max(20, avail - 18)))
-            self.user_label.show()
-            self.ai_label.hide()
-        elif ai:
-            self.ai_label.setFixedWidth(avail)
-            self.ai_label.setText(fm.elidedText(ai, Qt.ElideRight, max(20, avail - 18)))
-            self.user_label.hide()
-            self.ai_label.show()
+        role = self._role if self._role in ("user", "ai", "muted") else "user"
+        text = self._message.strip()
+        if role == "ai":
+            self.pill.setStyleSheet(self.AI_PILL)
+            self.badge.setText("AI")
+            self.badge.setStyleSheet(self.BADGE_STYLES["ai"])
+            self.accent.setStyleSheet("color:#c3adff; background:transparent; border:none;")
+        elif role == "muted":
+            self.pill.setStyleSheet(self.MUTED_PILL)
+            self.badge.setText("忽略")
+            self.badge.setStyleSheet(self.BADGE_STYLES["muted"])
+            self.accent.setStyleSheet("color:#8f95b3; background:transparent; border:none;")
         else:
-            self.user_label.hide()
-            self.ai_label.hide()
-        self.setToolTip((user + "    " + ai).strip())
+            self.pill.setStyleSheet(self.USER_PILL)
+            self.badge.setText("你")
+            self.badge.setStyleSheet(self.BADGE_STYLES["user"])
+            self.accent.setStyleSheet("color:#8fdcff; background:transparent; border:none;")
+        self.message_label.setStyleSheet(
+            f"color:{self.TEXT_COLORS[role]}; background:transparent; border:none; padding:0px;"
+        )
+        fm = QFontMetrics(self.message_label.font())
+        shown = fm.elidedText(text, Qt.ElideRight, max(20, int(self._text_width)))
+        self.message_label.setText(shown)
+        self.setToolTip(text)
 
     def schedule_hide(self, delay_ms: int = 700) -> None:
         """Hide after the reply finishes, unless new speech/AI activity arrives."""
@@ -1569,70 +1583,58 @@ class FloatingTranscriptWindow(QWidget):
         self.hide()
 
     def clear_transcript(self) -> None:
-        self._user_text = ""
-        self._ai_text = ""
-        self._user_role = "user"
+        self._message = ""
+        self._role = "user"
         self._assistant_turn_id = None
         self._render()
 
     def on_event(self, ev: dict) -> None:
-        """Show only the latest exchange; older turns are replaced as new speech starts."""
+        """Only the newest message is shown; every new utterance or reply replaces it."""
         t = ev.get("type")
         try:
             if t == "speech_started":
-                self._user_text = "我：正在听…"
-                self._user_role = "user"
-                self._ai_text = ""
+                self._role = "user"
+                self._message = "正在听…"
                 self._assistant_turn_id = None
-                self._render()
             elif t == "asr_partial":
                 text = str(ev.get("text") or "").strip()
-                self._user_text = "我：" + (text or "正在识别…")
-                self._user_role = "user"
-                self._ai_text = ""
-                self._render()
+                self._role = "user"
+                self._message = text or "正在识别…"
             elif t == "asr_final":
                 text = str(ev.get("text") or "").strip()
-                self._user_role = "user" if text else "muted"
-                self._user_text = "我：" + (text or "（没有听清）")
-                self._render()
+                self._role = "user" if text else "muted"
+                self._message = text or "（没有听清）"
             elif t == "utterance_ignored":
                 heard = str(ev.get("text") or "").strip()
-                self._user_role = "muted"
+                self._role = "muted"
                 if ev.get("reason") == "not_addressed":
-                    self._user_text = "我（已忽略背景语音）：" + (heard or "（听不清）")
+                    self._message = "已忽略背景语音：" + (heard or "（听不清）")
                 else:
-                    self._user_text = "我（未命中唤醒词，已忽略）：" + (heard or "（没有听清）")
-                self._ai_text = ""
+                    self._message = "未命中唤醒词，已忽略：" + (heard or "（没有听清）")
                 self._assistant_turn_id = None
-                self._render()
             elif t == "user_text":
-                text = str(ev.get("text") or "").strip()
-                self._user_text = "我：" + text
-                self._user_role = "user"
-                self._ai_text = ""
+                self._role = "user"
+                self._message = str(ev.get("text") or "").strip()
                 self._assistant_turn_id = None
-                self._render()
             elif t == "assistant_delta":
                 tid = ev.get("turn_id")
                 if tid in getattr(self.app, "dead_turns", set()):
                     return
                 delta = str(ev.get("text") or "")
-                if tid != self._assistant_turn_id or not self._ai_text:
-                    self._ai_text = ""
+                if self._role != "ai" or tid != self._assistant_turn_id:
+                    self._role = "ai"
+                    self._message = ""
                     self._assistant_turn_id = tid
-                if not self._ai_text:
-                    self._ai_text = "AI：" + delta
-                else:
-                    self._ai_text += delta
-                self._render()
+                self._message += delta
             elif t == "turn_cancelled":
-                if self._ai_text:
-                    self._ai_text += "（已打断）"
-                    self._render()
+                if self._role == "ai" and self._message:
+                    self._message += "（已打断）"
                 self._assistant_turn_id = None
             elif t == "reset_done":
                 self.clear_transcript()
+            else:
+                return
+            self._render()
         except Exception:
             pass  # live captions must never break the main UI/event pipeline
 
