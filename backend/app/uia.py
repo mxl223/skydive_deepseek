@@ -196,10 +196,11 @@ def _top_windows(auto) -> list[tuple[Any, dict[str, Any]]]:
                 continue
             pid = int(getattr(ctrl, "ProcessId", 0) or 0)
             if pid == mypid:
-                # Keep the floating text input protected, but allow the AI to inspect
-                # and operate SkyDive's own main console/settings windows.
-                if _safe_str(lambda: ctrl.Name).strip() == "SkyDive 文字输入":
-                    continue
+                # Never surface SkyDive's own windows in UIA searches: its chat text
+                # can mention the same window/button names as the real target and cause
+                # accidental self-clicks. Operating our own console uses screenshot
+                # coordinates + mouse_* allow_own_window=true instead.
+                continue
             name = _safe_str(lambda: ctrl.Name)
             meta = {
                 "hwnd": hwnd, "pid": pid, "name": name, "class": cls,

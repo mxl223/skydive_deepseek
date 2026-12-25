@@ -90,23 +90,51 @@ def _foreground_is_own_input() -> bool:
         return False
 
 
-def _point_is_own_window(gx: int, gy: int) -> bool:
-    """True if the point lands on SkyDive's protected floating text input bar.
-
-    Per user request the AI may operate SkyDive's main console/settings windows (e.g.
-    click its own continue button); only the floating input bar stays protected while
-    visible. The input bar also pauses the AI while focused.
-    """
+def _own_window_title_at(gx: int, gy: int) -> str:
+    """Title of SkyDive's own window under the point ('' if another app/desktop)."""
     try:
         pt = wintypes.POINT(int(gx), int(gy))
         user32.WindowFromPoint.argtypes = (wintypes.POINT,)
         user32.WindowFromPoint.restype = wintypes.HWND
         hwnd = user32.WindowFromPoint(pt)
         if not hwnd:
-            return False
-        return _is_floating_input_hwnd(hwnd)
+            return ""
+        root = user32.GetAncestor(wintypes.HWND(int(hwnd)), 2)
+        if root:
+            hwnd = root
+        if _window_pid(hwnd) != os.getpid():
+            return ""
+        return _window_title(hwnd)
     except Exception:
-        return False
+        return ""
+
+
+def _point_is_own_window(gx: int, gy: int) -> bool:
+    """True if the point lands on ANY SkyDive window (used for occlusion detection)."""
+    return bool(_own_window_title_at(gx, gy))
+
+
+def _own_window_target_error(gx: int, gy: int, allow_own_window: bool, action: str) -> str | None:
+    """Occlusion guard: don't let an intended external target click SkyDive's window.
+
+    The floating input is always protected. Other SkyDive windows (main console,
+    settings, live captions) are only operable when the model explicitly passes
+    allow_own_window=true because the user asked to operate SkyDive's own console.
+    Otherwise a hit on our own window most likely means SkyDive is covering the
+    other program the model actually wanted to reach.
+    """
+    title = _own_window_title_at(gx, gy)
+    if not title:
+        return None
+    if title in PROTECTED_OWN_WINDOW_TITLES:
+        return (f"{action}目标位于 SkyDive 的悬浮文字输入条上，不能操作它。"
+                "请等用户输入完或按 Esc 收起输入条后再试。")
+    if allow_own_window:
+        return None
+    return (f"{action}位置被 SkyDive 自己的窗口（{title}）覆盖/挡住了。"
+            "这通常意味着 SkyDive 窗口正好遮住了你要操作的其他程序；为避免误点已拒绝。"
+            "只有用户明确要求操作 SkyDive 自己的控制台/设置时才传 allow_own_window=true；"
+            "否则请让用户最小化或移开 SkyDive 窗口后再试，不要用 allow_own_window 绕过。")
 
 
 class ScreenError(RuntimeError):
@@ -892,6 +920,7 @@ class ScreenController:
         """One continuous smooth stroke: circle / ellipse / Catmull-Rom freeform path."""
         mon = self._monitor(args)
         shape = str(args.get("shape") or "circle").strip().lower()
+        allow_own_window = bool(args.get("allow_own_window", False))
         if shape not in {"circle", "ellipse", "points"}:
             raise ScreenError("shape 必须是 circle、ellipse 或 points。")
         width, height = int(mon["width"]), int(mon["height"])
@@ -984,8 +1013,11 @@ class ScreenController:
         actual_ms = max(duration, n_steps * 4)
         step_delay = actual_ms / 1000.0 / n_steps
         down, up = BUTTON_FLAGS["left"]
-        if _point_is_own_window(global_pts[0][0], global_pts[0][1]):
-            raise ScreenError("绘制起点位于 SkyDive 的悬浮文字输入条上，不能操作输入条。请先按 Esc 收起输入条，或改到目标画布上绘制。")
+        own_error = _own_window_target_error(
+            global_pts[0][0], global_pts[0][1], allow_own_window, "绘制起点"
+        )
+        if own_error:
+            raise ScreenError(own_error)
         action_epoch = self._current_action_epoch()
         saved_clip = _get_cursor_clip()
         aborted = False
@@ -1092,9 +1124,11 @@ class ScreenController:
                 x, y = _parse_xy(args)
                 button = _validate_button(args.get("button"))
                 clicks = max(1, min(int(args.get("clicks") or 1), 3))
+                allow_own_window = bool(args.get("allow_own_window", False))
                 gx, gy = self._global_point(x, y, mon)
-                if _point_is_own_window(gx, gy):
-                    return {"ok": False, "error": "目标位置是 SkyDive 的悬浮文字输入条，不能点击它；主窗口/控制台可以操作。请等用户输入完或按 Esc 收起输入条后再试。"}
+                own_error = _own_window_target_error(gx, gy, allow_own_window, "点击")
+                if own_error:
+                    return {"ok": False, "error": own_error}
                 down, up = BUTTON_FLAGS[button]
                 with self._input_lock, self.guard.mouse_lease():
                     original = cursor_position()
@@ -1126,11 +1160,13 @@ class ScreenController:
                 button = _validate_button(args.get("button"))
                 duration = int(args.get("duration_ms") or 400)
                 duration = max(120, min(duration, 3000))
+                allow_own_window = bool(args.get("allow_own_window", False))
                 gfx, gfy = self._global_point(fx, fy, mon)
                 gtx, gty = self._global_point(tx, ty, mon)
                 down, up = BUTTON_FLAGS[button]
-                if _point_is_own_window(gfx, gfy):
-                    raise ScreenError("拖动起点位于 SkyDive 的悬浮文字输入条上，不能操作输入条。请先按 Esc 收起输入条。")
+                own_error = _own_window_target_error(gfx, gfy, allow_own_window, "拖动起点")
+                if own_error:
+                    raise ScreenError(own_error)
                 action_epoch = self._current_action_epoch()
                 steps = max(8, min(45, duration // 15))
                 aborted = False
@@ -1211,9 +1247,11 @@ class ScreenController:
                 if direction not in {"up", "down"}:
                     raise ScreenError("direction 只能是 up 或 down。")
                 amount = max(1, min(int(args.get("amount") or 3), 20))
+                allow_own_window = bool(args.get("allow_own_window", False))
                 gx, gy = self._global_point(x, y, mon)
-                if _point_is_own_window(gx, gy):
-                    return {"ok": False, "error": "滚动目标位于 SkyDive 的悬浮文字输入条上，不能滚动它；主窗口/控制台可以操作。"}
+                own_error = _own_window_target_error(gx, gy, allow_own_window, "滚动")
+                if own_error:
+                    return {"ok": False, "error": own_error}
                 with self._input_lock, self.guard.mouse_lease():
                     original = cursor_position()
                     try:
@@ -1307,7 +1345,7 @@ SCREEN_TOOLS = [
         "type": "function",
         "function": {
             "name": "mouse_click",
-            "description": "移动鼠标到截图像素坐标 (x, y) 并点击。坐标基于当前显示器原始截图（左上角 0,0）。click left/right/middle；clicks=2 双击。仅在用户明确要求点击屏幕时使用。操作后你会收到最新截图。",
+            "description": "移动鼠标到截图像素坐标 (x, y) 并点击。坐标基于当前显示器原始截图（左上角 0,0）。click left/right/middle；clicks=2 双击。仅在用户明确要求点击屏幕时使用。操作后你会收到最新截图。默认如果落点被 SkyDive 自己的窗口（主窗口/控制台/字幕等）挡住会拒绝并提示遮挡，绝不误点自己的窗口；只有用户明确要求操作 SkyDive 自己的控制台时才传 allow_own_window=true。悬浮文字输入条任何时候都不能点。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1315,6 +1353,7 @@ SCREEN_TOOLS = [
                     "y": {"type": "integer"},
                     "button": {"type": "string", "enum": ["left", "right", "middle"]},
                     "clicks": {"type": "integer", "minimum": 1, "maximum": 3},
+                    "allow_own_window": {"type": "boolean", "description": "默认 false：落点在自己窗口上视为遮挡并拒绝。只有用户明确要求操作 SkyDive 主窗口/控制台时才传 true；不能用来绕过遮挡。"},
                     "monitor": _MONITOR_PROP,
                 },
                 "required": ["x", "y"],
@@ -1325,7 +1364,7 @@ SCREEN_TOOLS = [
         "type": "function",
         "function": {
             "name": "mouse_drag",
-            "description": "按住鼠标从截图像素坐标 (from_x, from_y) 拖动到 (to_x, to_y)。用于拖动窗口、滑块或选择文本。仅在用户明确要求拖动时使用。拖动期间 AI 独占并隐藏真实系统光标（只显示橙色 AI 光标）；如果用户同时动了真实鼠标，拖动会立即中止并返回 error/aborted=true，此时诚实询问用户是否继续，不要假装成功。",
+            "description": "按住鼠标从截图像素坐标 (from_x, from_y) 拖动到 (to_x, to_y)。用于拖动窗口、滑块或选择文本。仅在用户明确要求拖动时使用。拖动期间 AI 独占并隐藏真实系统光标（只显示橙色 AI 光标）；如果用户同时动了真实鼠标，拖动会立即中止并返回 error/aborted=true，此时诚实询问用户是否继续，不要假装成功。默认如果起点被 SkyDive 自己的窗口挡住会拒绝；只有用户明确要求操作 SkyDive 控制台时才传 allow_own_window=true。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1333,6 +1372,7 @@ SCREEN_TOOLS = [
                     "to_x": {"type": "integer"}, "to_y": {"type": "integer"},
                     "button": {"type": "string", "enum": ["left", "right", "middle"]},
                     "duration_ms": {"type": "integer", "minimum": 120, "maximum": 3000},
+                    "allow_own_window": {"type": "boolean", "description": "默认 false：起点在 SkyDive 自己窗口上视为遮挡并拒绝。只有用户明确要求操作 SkyDive 自己窗口时才传 true。"},
                     "monitor": _MONITOR_PROP,
                 },
                 "required": ["from_x", "from_y", "to_x", "to_y"],
@@ -1343,13 +1383,14 @@ SCREEN_TOOLS = [
         "type": "function",
         "function": {
             "name": "mouse_scroll",
-            "description": "把鼠标移到 (x, y) 后上下滚动屏幕。direction 是 up 或 down，amount 是滚动格数（1-20）。",
+            "description": "把鼠标移到 (x, y) 后上下滚动屏幕。direction 是 up 或 down，amount 是滚动格数（1-20）。默认如果目标被 SkyDive 自己的窗口挡住会拒绝；只有用户明确要求操作 SkyDive 控制台时才传 allow_own_window=true。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "x": {"type": "integer"}, "y": {"type": "integer"},
                     "direction": {"type": "string", "enum": ["up", "down"]},
                     "amount": {"type": "integer", "minimum": 1, "maximum": 20},
+                    "allow_own_window": {"type": "boolean", "description": "默认 false：落点在自己窗口上视为遮挡并拒绝；仅用户明确要求操作 SkyDive 控制台时传 true。"},
                     "monitor": _MONITOR_PROP,
                 },
                 "required": ["x", "y"],
@@ -1384,7 +1425,7 @@ SCREEN_TOOLS = [
         "type": "function",
         "function": {
             "name": "mouse_draw",
-            "description": "一次连续笔画平滑绘制圆弧/椭圆/样条曲线。画正圆、椭圆、花瓣、波浪线等曲线时用本工具，不要用多段 mouse_drag 折线去拼圆（会看到棱角/接缝）。shape=circle 传 center_x, center_y, radius；shape=ellipse 传 center_x, center_y, radius_x, radius_y；shape=points 传 points=[[x,y],...]（可选 smooth=true/false、closed）。中心/半径/点都是当前显示器原始截图的像素坐标；画整圆默认从正上方开始顺时针 360°。只在用户明确要求绘制时使用，需要屏幕共享+允许 AI 操作鼠标。绘制期间真实光标临时隐藏锁定，物理鼠标一动会立即中止并返回 aborted=true。画完必须看新截图核对：如果画图软件当前没选中画笔，请先选画笔（或用户手动选形状工具）。",
+            "description": "一次连续笔画平滑绘制圆弧/椭圆/样条曲线。画正圆、椭圆、花瓣、波浪线等曲线时用本工具，不要用多段 mouse_drag 折线去拼圆（会看到棱角/接缝）。shape=circle 传 center_x, center_y, radius；shape=ellipse 传 center_x, center_y, radius_x, radius_y；shape=points 传 points=[[x,y],...]（可选 smooth=true/false、closed）。中心/半径/点都是当前显示器原始截图的像素坐标；画整圆默认从正上方开始顺时针 360°。只在用户明确要求绘制时使用，需要屏幕共享+允许 AI 操作鼠标。绘制期间真实光标临时隐藏锁定，物理鼠标一动会立即中止并返回 aborted=true。画完必须看新截图核对：如果画图软件当前没选中画笔，请先选画笔（或用户手动选形状工具）。默认如果起点被 SkyDive 自己的窗口挡住会拒绝；只有用户明确要求在自己的控制台绘制时才传 allow_own_window=true。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1401,6 +1442,7 @@ SCREEN_TOOLS = [
                     "sweep_deg": {"type": "number", "description": "圆/椭圆扫过角度，默认 360（整圆）；负值逆时针；可画弧"},
                     "steps": {"type": "integer", "minimum": 16, "maximum": 160, "description": "圆/椭圆的采样段数，默认 96；越大越平滑"},
                     "duration_ms": {"type": "integer", "minimum": 120, "maximum": 5000, "description": "总移动时间，默认 1000；太短可能被应用丢点"},
+                    "allow_own_window": {"type": "boolean", "description": "默认 false：起点在 SkyDive 自己窗口上视为遮挡并拒绝；仅用户明确要求在自己的控制台绘制时传 true。"},
                     "monitor": _MONITOR_PROP,
                 },
                 "required": ["shape"],

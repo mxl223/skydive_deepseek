@@ -27,16 +27,30 @@ def test_screen_requires_user_permissions():
     assert c.allow_input is False
 
 
-def test_only_floating_input_stays_protected_from_ai_but_main_console_is_allowed(monkeypatch):
+def test_own_window_occlusion_guard_requires_explicit_allow_and_always_protects_input(monkeypatch):
     import app.screen as screen_mod
     assert screen_mod._is_protected_own_window("SkyDive 文字输入", 100, own_pid=100) is True
     assert screen_mod._is_protected_own_window("SkyDive DeepSeek", 100, own_pid=100) is False
     assert screen_mod._is_protected_own_window("SkyDive 设置", 100, own_pid=100) is False
     assert screen_mod._is_protected_own_window("SkyDive 文字输入", 101, own_pid=100) is False
-    # UIA's own-process filter must skip only the floating input, not the console.
+    # UIA must never return SkyDive's own windows (chat text can mimic target names).
     from pathlib import Path
     uia_src = (Path(screen_mod.__file__).resolve().parents[1] / "app" / "uia.py").read_text(encoding="utf-8")
-    assert 'ctrl.Name).strip() == "SkyDive 文字输入"' in uia_src
+    assert "Never surface SkyDive's own windows" in uia_src
+    monkeypatch.setattr(screen_mod, "_own_window_title_at", lambda gx, gy: "")
+    assert screen_mod._own_window_target_error(10, 10, False, "点击") is None
+    monkeypatch.setattr(screen_mod, "_own_window_title_at", lambda gx, gy: "SkyDive DeepSeek")
+    default_error = screen_mod._own_window_target_error(10, 10, False, "点击")
+    assert default_error and "挡住了" in default_error and "allow_own_window=true" in default_error
+    assert screen_mod._own_window_target_error(10, 10, True, "点击") is None
+    monkeypatch.setattr(screen_mod, "_own_window_title_at", lambda gx, gy: "SkyDive 文字输入")
+    blocked = screen_mod._own_window_target_error(10, 10, True, "点击")
+    assert blocked and "悬浮文字输入条" in blocked
+    # Mouse tools expose the explicit opt-in flag.
+    from app.screen import SCREEN_TOOLS
+    by_name = {t["function"]["name"]: t["function"] for t in SCREEN_TOOLS}
+    for tool in ("mouse_click", "mouse_drag", "mouse_scroll", "mouse_draw"):
+        assert "allow_own_window" in by_name[tool]["parameters"]["properties"], tool
 
 
 def test_custom_hotkeys_are_allowed_through_ai_keyboard_guard(monkeypatch):
@@ -69,6 +83,34 @@ def test_screen_rejects_bad_coordinates_without_acting():
     assert r["ok"] is False
     assert "mouse_click" in SCREEN_TOOL_NAMES and "keyboard_type" in SCREEN_TOOL_NAMES
     assert "mouse_draw" in SCREEN_TOOL_NAMES
+
+
+def test_mouse_click_refuses_own_window_occlusion_unless_explicitly_allowed(monkeypatch):
+    import contextlib
+    import app.screen as screen_mod
+
+    class DummyGuard:
+        def mouse_lease(self):
+            return contextlib.nullcontext()
+
+    c = ScreenController()
+    c.shared = True
+    c.allow_input = True
+    c.guard = DummyGuard()
+    c._monitors = [{"index": 1, "left": 0, "top": 0, "width": 1920, "height": 1080,
+                    "is_primary": True, "name": "test"}]
+    c.active_monitor = 1
+    monkeypatch.setattr(screen_mod, "_own_window_title_at", lambda gx, gy: "SkyDive DeepSeek")
+    r = c.execute("mouse_click", {"x": 100, "y": 100})
+    assert r["ok"] is False and "allow_own_window=true" in r["error"] and "挡住了" in r["error"]
+    # Explicit opt-in (user asked to operate SkyDive's own console) reaches the click path.
+    moves, clicks, restored = [], [], []
+    monkeypatch.setattr(screen_mod, "cursor_position", lambda: (5, 6))
+    monkeypatch.setattr(c, "_move_global", lambda gx, gy: moves.append((gx, gy)))
+    monkeypatch.setattr(screen_mod, "_mouse_event", lambda *a, **k: clicks.append(1))
+    monkeypatch.setattr(c, "_restore_cursor", lambda pos: restored.append(pos))
+    r2 = c.execute("mouse_click", {"x": 100, "y": 100, "allow_own_window": True})
+    assert r2["ok"] is True and moves == [(100, 100)] and len(clicks) == 2 and restored == [(5, 6)]
 
 
 def test_ellipse_outline_is_closed_smooth_circle():

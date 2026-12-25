@@ -1458,6 +1458,267 @@ class SkillsWindow(QWidget):
         self._set_status(("已卸载：" + name) if ok else "卸载失败：未找到技能目录", error=not ok)
 
 
+class FloatingTranscriptWindow(QWidget):
+    """Always-on-top live captions: blue = what I said/recognized, purple = AI reply."""
+
+    visibilityChanged = Signal(bool)
+    ROLE_STYLES = {
+        "user": ("background: rgba(29,95,142,185); color:#c7f2ff;"
+                 " border:1px solid rgba(91,205,255,85); border-radius:12px; padding:8px 10px; font-size:13px;"),
+        "user_partial": ("background: rgba(29,88,128,145); color:#9fd9f1;"
+                         " border:1px solid rgba(91,205,255,55); border-radius:12px; padding:8px 10px; font-size:13px;"),
+        "assistant": ("background: rgba(83,61,148,190); color:#f0e8ff;"
+                      " border:1px solid rgba(188,168,255,90); border-radius:12px; padding:8px 10px; font-size:13px;"),
+        "muted": ("background: rgba(73,78,107,135); color:#b0b5d2;"
+                  " border:1px solid rgba(145,155,195,50); border-radius:12px; padding:7px 10px; font-size:12px;"),
+    }
+
+    def __init__(self, app: "SkyDiveWindow") -> None:
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.app = app
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setWindowFlag(Qt.WindowDoesNotAcceptFocus, True)
+        self.setWindowTitle("SkyDive 实时字幕")
+        self.setWindowIcon(QIcon(str(ROOT / "assets" / "skydive.ico")))
+        self.setFixedSize(470, 300)
+        self._placed = False
+        self._rows: list[QLabel] = []
+        self._live_user_label: QLabel | None = None
+        self._last_asr_text: str | None = None
+        self._assistant_turn_id = None
+        self._assistant_label: QLabel | None = None
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(10, 10, 10, 10)
+        self.stage = StageFrame()
+        outer.addWidget(self.stage)
+        root = QVBoxLayout(self.stage)
+        root.setContentsMargins(14, 9, 14, 12)
+        root.setSpacing(6)
+
+        self._head_widget = QWidget()
+        self._head_widget.setAttribute(Qt.WA_TranslucentBackground, True)
+        head = QHBoxLayout(self._head_widget)
+        head.setContentsMargins(2, 0, 0, 0)
+        head.setSpacing(7)
+        title = QLabel("实时字幕")
+        title.setStyleSheet("color:#f0edff; font-size:14px; font-weight:700;")
+        head.addWidget(title)
+        legend_me = QLabel("● 我")
+        legend_me.setStyleSheet("color:#84ddff; font-size:11px;")
+        head.addWidget(legend_me)
+        legend_ai = QLabel("● AI")
+        legend_ai.setStyleSheet("color:#d1bcff; font-size:11px;")
+        head.addWidget(legend_ai)
+        head.addStretch(1)
+        self.status_label = QLabel("等待语音…")
+        self.status_label.setStyleSheet("color:#9ea3c9; font-size:11px;")
+        head.addWidget(self.status_label)
+        self.close_btn = _icon_button("✕", "关闭实时字幕", self.app.hide_transcript_by_user)
+        head.addWidget(self.close_btn)
+        root.addWidget(self._head_widget)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.scroll.viewport().setStyleSheet("background: transparent;")
+        self._container = QWidget()
+        self._container.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._container.setStyleSheet("background: transparent;")
+        self._layout = QVBoxLayout(self._container)
+        self._layout.setContentsMargins(2, 2, 4, 2)
+        self._layout.setSpacing(7)
+        self._layout.addStretch(1)
+        self.scroll.setWidget(self._container)
+        root.addWidget(self.scroll, 1)
+
+        hint = QLabel("蓝色 = 我说的/识别出的字 · 紫色 = AI 的回复")
+        hint.setStyleSheet("color:#777ba3; font-size:10px;")
+        root.addWidget(hint)
+        self.stage.installEventFilter(self)
+        self._head_widget.installEventFilter(self)
+        self.hide()
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj in (self.stage, self._head_widget) and event.type() == QEvent.Type.MouseButtonPress:
+            if event.button() == Qt.LeftButton:
+                if obj is self._head_widget or event.position().y() <= 48:
+                    wh = self.windowHandle()
+                    if wh is not None:
+                        wh.startSystemMove()
+                    return True
+        return super().eventFilter(obj, event)
+
+    @classmethod
+    def _style_for(cls, role: str) -> str:
+        return cls.ROLE_STYLES.get(role, cls.ROLE_STYLES["muted"])
+
+    def _new_label(self, role: str, text: str) -> QLabel:
+        lab = QLabel(text)
+        lab.setWordWrap(True)
+        lab.setTextFormat(Qt.PlainText)
+        lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lab.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        lab.setStyleSheet(self._style_for(role))
+        self._layout.insertWidget(max(0, self._layout.count() - 1), lab)
+        self._rows.append(lab)
+        while len(self._rows) > 24:
+            old = self._rows.pop(0)
+            self._layout.removeWidget(old)
+            old.deleteLater()
+        self._scroll_bottom()
+        return lab
+
+    def _set_role(self, label: QLabel | None, role: str) -> None:
+        if label is not None:
+            label.setStyleSheet(self._style_for(role))
+
+    def _scroll_bottom(self) -> None:
+        QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(
+            self.scroll.verticalScrollBar().maximum()))
+
+    def _set_status(self, text: str, color: str = "#9ea3c9") -> None:
+        self.status_label.setText(text)
+        self.status_label.setStyleSheet(f"color:{color}; font-size:11px;")
+
+    def _start_live_user(self) -> None:
+        if self._live_user_label is None:
+            self._live_user_label = self._new_label("user_partial", "我：正在听…")
+        else:
+            self._live_user_label.setText("我：正在听…")
+            self._set_role(self._live_user_label, "user_partial")
+        self._scroll_bottom()
+
+    def clear_transcript(self) -> None:
+        for label in self._rows:
+            self._layout.removeWidget(label)
+            label.deleteLater()
+        self._rows = []
+        self._live_user_label = None
+        self._last_asr_text = None
+        self._assistant_label = None
+        self._assistant_turn_id = None
+        self._set_status("等待语音…")
+
+    def on_event(self, ev: dict) -> None:
+        """Mirror the main chat's speech/recognition/reply text into the live caption."""
+        t = ev.get("type")
+        try:
+            if t == "mic_state":
+                on = bool(ev.get("on"))
+                self._set_status("持续监听中 · 等你说话" if on else "已暂停聆听",
+                                 "#a5aad6" if on else "#8e91b9")
+            elif t == "speech_started":
+                self._start_live_user()
+                self._set_status("正在听…", "#ad95ff")
+            elif t == "asr_partial":
+                text = str(ev.get("text") or "").strip()
+                if self._live_user_label is None:
+                    self._live_user_label = self._new_label("user_partial", "我：正在听…")
+                self._live_user_label.setText("我：" + (text or "正在识别…"))
+                self._set_role(self._live_user_label, "user_partial")
+                self._scroll_bottom()
+                self._set_status("识别中…", "#ad95ff")
+            elif t == "asr_final":
+                text = str(ev.get("text") or "").strip()
+                if self._live_user_label is not None:
+                    lab, self._live_user_label = self._live_user_label, None
+                else:
+                    lab = self._new_label("user", "我：" + text)
+                if text:
+                    lab.setText("我：" + text)
+                    self._set_role(lab, "user")
+                else:
+                    lab.setText("我：（没有听清）")
+                    self._set_role(lab, "muted")
+                self._last_asr_text = text
+                self._set_status("已识别 · 交给 AI", "#8f93bc")
+                self._scroll_bottom()
+            elif t == "utterance_ignored":
+                heard = str(ev.get("text") or "").strip()
+                if self._live_user_label is not None:
+                    lab, self._live_user_label = self._live_user_label, None
+                else:
+                    lab = self._new_label("muted", "")
+                if ev.get("reason") == "not_addressed":
+                    lab.setText("我（已忽略背景闲聊/音乐/噪声）：" + (heard or "（听不清）"))
+                else:
+                    lab.setText("我（未命中唤醒词，已忽略）：" + (heard or "（没有听清）"))
+                self._set_role(lab, "muted")
+                self._last_asr_text = None
+                self._set_status("已忽略背景语音", "#8e91b9")
+                self._scroll_bottom()
+            elif t == "user_text":
+                text = str(ev.get("text") or "").strip()
+                if self._live_user_label is not None:
+                    lab, self._live_user_label = self._live_user_label, None
+                    lab.setText("我：" + text)
+                    self._set_role(lab, "user")
+                elif self._last_asr_text is not None and text == self._last_asr_text:
+                    pass  # already displayed by asr_final for this same voice command
+                else:
+                    self._new_label("user", "我：" + text)
+                self._last_asr_text = None
+                self._assistant_label = None
+                self._assistant_turn_id = None
+                self._set_status("AI 思考中…", "#d1bcff")
+                self._scroll_bottom()
+            elif t == "assistant_delta":
+                tid = ev.get("turn_id")
+                if tid in getattr(self.app, "dead_turns", set()):
+                    return
+                delta = str(ev.get("text") or "")
+                if self._assistant_label is None or self._assistant_turn_id != tid:
+                    self._assistant_label = self._new_label("assistant", "AI：")
+                    self._assistant_turn_id = tid
+                self._assistant_label.setText(self._assistant_label.text() + delta)
+                self._scroll_bottom()
+                self._set_status("AI 回答中…", "#d1bcff")
+            elif t == "audio_meta":
+                if ev.get("turn_id") not in getattr(self.app, "dead_turns", set()):
+                    self._set_status("AI 正在说…", "#d1bcff")
+            elif t == "playing_state":
+                if ev.get("playing"):
+                    self._set_status("AI 正在说…", "#d1bcff")
+                elif getattr(self.app, "mic_on", False):
+                    self._set_status("持续监听中 · 等你说话", "#a5aad6")
+                else:
+                    self._set_status("已暂停聆听", "#8e91b9")
+            elif t == "turn_cancelled":
+                if self._assistant_label is not None:
+                    self._assistant_label.setText(self._assistant_label.text() + "\n（已打断）")
+                    self._set_role(self._assistant_label, "muted")
+                self._assistant_label = None
+                self._assistant_turn_id = None
+                self._set_status("已打断", "#ffd27a")
+                self._scroll_bottom()
+            elif t == "reset_done":
+                self.clear_transcript()
+            elif t == "error":
+                self._set_status("出错了 · 请查看主窗口", "#ff9fb2")
+        except Exception:
+            pass  # live captions must never break the main UI/event pipeline
+
+    def show_window(self) -> None:
+        if not self._placed:
+            geo = QGuiApplication.primaryScreen().availableGeometry()
+            self.move(max(geo.x() + 12, geo.right() - self.width() - 22), geo.y() + 78)
+            self._placed = True
+        self.show()
+        self.raise_()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.visibilityChanged.emit(True)
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self.visibilityChanged.emit(False)
+
+
 class HotkeyEdit(QLineEdit):
     """Read-only shortcut field that records the next non-modifier key combination."""
 
@@ -1943,6 +2204,10 @@ class SkyDiveWindow(QWidget):
         self.input_edit = self.input_window.edit
         self.input_window.visibilityChanged.connect(self._sync_input_button)
         self._sync_input_button(False)
+        self._transcript_user_closed = False
+        self.transcript_window = FloatingTranscriptWindow(self)
+        self.transcript_window.visibilityChanged.connect(self._sync_transcript_button)
+        self._sync_transcript_button(False)
         self.overlay = AiCursorOverlay()
         self.backend = DesktopBackend()
         self.backend.start()
@@ -2042,8 +2307,10 @@ class SkyDiveWindow(QWidget):
         b.addWidget(self.interrupt_btn)
         b.addStretch(1)
         self.input_btn = _icon_button("⌨", "打字输入", self.on_toggle_input)
+        self.transcript_btn = _icon_button("CC", "实时字幕悬浮窗（识别文字 + AI 回复）", self.on_toggle_transcript)
         self.settings_btn = _icon_button("⚙", "设置（麦克风 / 屏幕共享 / 权限）", self.open_settings)
         b.addWidget(self.input_btn)
+        b.addWidget(self.transcript_btn)
         b.addWidget(self.settings_btn)
         root.addWidget(self.bottom_bar)
 
@@ -2140,6 +2407,33 @@ class SkyDiveWindow(QWidget):
         except Exception:
             pass
 
+    def _sync_transcript_button(self, visible: bool) -> None:
+        try:
+            self.transcript_btn.set_kind("accent" if visible else "ghost")
+        except Exception:
+            pass
+
+    def show_transcript(self, force: bool = False) -> None:
+        """Show the live-caption window (unless the user explicitly closed it)."""
+        if force:
+            self._transcript_user_closed = False
+        if getattr(self, "_transcript_user_closed", False) or getattr(self, "_closing", False):
+            return
+        try:
+            self.transcript_window.show_window()
+        except Exception:
+            pass
+
+    def on_toggle_transcript(self) -> None:
+        if self.transcript_window.isVisible():
+            self.hide_transcript_by_user()
+        else:
+            self.show_transcript(force=True)
+
+    def hide_transcript_by_user(self) -> None:
+        self._transcript_user_closed = True
+        self.transcript_window.hide()
+
     def on_mic_click(self) -> None:
         if not self.ready:
             self.show_toast("后端还在加载模型，请稍等…")
@@ -2155,11 +2449,15 @@ class SkyDiveWindow(QWidget):
             self._sync_settings_level(0.0)
         else:
             self.prefs.update(mic_on=True)
+            self._transcript_user_closed = False
+            self.show_transcript()
             self.backend.post({"type": "mic_on"})
 
     def on_ptt_down(self) -> None:
         if not self.ready:
             return
+        self._transcript_user_closed = False
+        self.show_transcript()
         self.ptt_btn.set_kind("accent")
         self.backend.post({"type": "ptt_down"})
 
@@ -2465,6 +2763,10 @@ class SkyDiveWindow(QWidget):
     def _handle_event(self, ev: dict) -> None:
         t = ev.get("type")
         sw = self.settings_window
+        try:
+            self.transcript_window.on_event(ev)
+        except Exception:
+            pass
         if t == "loading":
             self._show_loading_pill()
         elif t == "ready":
@@ -2501,6 +2803,8 @@ class SkyDiveWindow(QWidget):
             if self.mic_on:
                 self._set_state("capturing" if self.speech_active else "listening")
                 self._set_caption("我在听，请说…", "#8e91b9")
+                self._transcript_user_closed = False
+                self.show_transcript()
             else:
                 self.speech_active = False
                 self._set_state("idle")
@@ -2513,14 +2817,18 @@ class SkyDiveWindow(QWidget):
             self.mic_silent = False
             self._set_caption("正在听…", ACCENT)
             self._set_state("capturing")
+            self.show_transcript()
         elif t == "asr_partial":
             self._set_caption(ev.get("text") or "正在听…", ACCENT)
+            self.show_transcript()
         elif t == "asr_final":
             self._set_caption(ev.get("text") or "（没有听清）", TEXT)
             self.speech_active = False
+            self.show_transcript()
         elif t == "utterance_ignored":
             self.speech_active = False
             self._set_state("listening" if self.mic_on else "idle")
+            self.show_transcript()
             heard = ev.get("text") or ""
             if ev.get("reason") == "not_addressed":
                 self._set_caption("已忽略背景闲聊/音乐或噪声" + (f"（听成：“{heard}”）" if heard else "")
@@ -2533,6 +2841,7 @@ class SkyDiveWindow(QWidget):
             self.current_assistant_turn = None
             self._set_state("thinking")
             self._set_caption("正在理解你的意思…", "#8e91b9")
+            self.show_transcript()
         elif t == "assistant_delta":
             tid = ev.get("turn_id")
             if tid in self.dead_turns:
@@ -2542,6 +2851,7 @@ class SkyDiveWindow(QWidget):
                 self.chat_view.start_assistant(tid)
                 self.current_assistant_turn = tid
             self.chat_view.add_delta(ev.get("text", ""))
+            self.show_transcript()
             if self.ui_state != "speaking":
                 self._set_state("thinking")
         elif t == "audio_meta":
@@ -2852,6 +3162,10 @@ class SkyDiveWindow(QWidget):
             self.input_window.close()
         except Exception:
             pass
+        try:
+            self.transcript_window.close()
+        except Exception:
+            pass
         if self.settings_window is not None:
             try:
                 self.settings_window.close()
@@ -2865,6 +3179,11 @@ class SkyDiveWindow(QWidget):
         if self.api_window is not None:
             try:
                 self.api_window.close()
+            except Exception:
+                pass
+        if self.shortcuts_window is not None:
+            try:
+                self.shortcuts_window.close()
             except Exception:
                 pass
         try:
