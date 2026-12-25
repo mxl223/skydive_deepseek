@@ -40,7 +40,8 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, 
 
 from desktop.hotkeys import (ACTIONS, DEFAULT_HOTKEYS, normalize_hotkey, parse_hotkey,  # noqa: E402
                              sanitize_hotkeys)
-from desktop.preferences import DesktopPreferences  # noqa: E402
+from desktop.preferences import (CAPTION_POSITION_CHOICES, DesktopPreferences,  # noqa: E402
+                                  sanitize_caption_position)
 
 BG = "#070813"
 ACCENT = "#a88bff"
@@ -1474,6 +1475,11 @@ class FloatingTranscriptWindow(QWidget):
         "muted": "background: rgba(152,158,184,200); color:#1c2130; border-radius:9px; font-weight:700;",
     }
     TEXT_COLORS = {"user": "#d9f5ff", "ai": "#f5edff", "muted": "#c3c8df"}
+    MIN_WIDTH = 300
+    MAX_WIDTH = 760
+    HEIGHT = 56
+    CHROME_WIDTH = 108
+    EDGE_PAD = 22
 
     def __init__(self, app: "SkyDiveWindow") -> None:
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
@@ -1483,8 +1489,8 @@ class FloatingTranscriptWindow(QWidget):
         self.setWindowFlag(Qt.WindowDoesNotAcceptFocus, True)
         self.setWindowTitle("SkyDive 实时字幕")
         self.setWindowIcon(QIcon(str(ROOT / "assets" / "skydive.ico")))
-        self.setFixedSize(680, 56)
-        self._placed = False
+        self.setFixedHeight(self.HEIGHT)
+        self.setFixedWidth(self.MIN_WIDTH)
         self._message = ""
         self._role = "user"  # user / ai / muted
         self._assistant_turn_id = None
@@ -1527,7 +1533,7 @@ class FloatingTranscriptWindow(QWidget):
         accent_font.setPixelSize(9)
         self.accent.setFont(accent_font)
         row.addWidget(self.accent)
-        self._text_width = self.width() - 10 - 6 - 12 - 16 - 32 - 10 - 12 - 10
+        self._text_width = self.width() - self.CHROME_WIDTH
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self._maybe_hide)
@@ -1565,9 +1571,55 @@ class FloatingTranscriptWindow(QWidget):
             f"color:{self.TEXT_COLORS[role]}; background:transparent; border:none; padding:0px;"
         )
         fm = QFontMetrics(self.message_label.font())
+        self._fit_width_to_text(text, fm)
         shown = fm.elidedText(text, Qt.ElideRight, max(20, int(self._text_width)))
         self.message_label.setText(shown)
         self.setToolTip(text)
+        self._reposition()
+
+    def _fit_width_to_text(self, text: str, fm: QFontMetrics) -> None:
+        """Shrink/grow the bar to the current message (short messages = shorter bar)."""
+        geo = QGuiApplication.primaryScreen().availableGeometry()
+        max_width = max(self.MIN_WIDTH, min(self.MAX_WIDTH, geo.width() - 2 * self.EDGE_PAD))
+        natural = fm.horizontalAdvance(text)
+        width = max(self.MIN_WIDTH, min(max_width, natural + self.CHROME_WIDTH + 8))
+        if width != self.width():
+            self.setFixedWidth(width)
+        self._text_width = self.width() - self.CHROME_WIDTH
+
+    def _reposition(self) -> None:
+        """Place per user setting; stack above the floating input when both would overlap."""
+        geo = QGuiApplication.primaryScreen().availableGeometry()
+        w, h = self.width(), self.height()
+        mode = getattr(self.app, "caption_position", "bottom_center")
+        if mode == "top_center":
+            x = geo.x() + (geo.width() - w) // 2
+            y = geo.y() + 56
+        elif mode == "top_right":
+            x = geo.right() - w - self.EDGE_PAD
+            y = geo.y() + 78
+        elif mode == "bottom_right":
+            x = geo.right() - w - self.EDGE_PAD
+            y = geo.bottom() - h - self.EDGE_PAD
+        else:  # bottom_center (default)
+            x = geo.x() + (geo.width() - w) // 2
+            y = geo.bottom() - h - self.EDGE_PAD
+        x = max(geo.x() + 12, min(x, geo.right() - w - 12))
+        # The text input floats at bottom-center. When both are visible and would
+        # overlap, place the caption directly above the input box with a small gap.
+        input_window = getattr(self.app, "input_window", None)
+        if input_window is not None and input_window.isVisible():
+            ix, iy, iw, ih = input_window.x(), input_window.y(), input_window.width(), input_window.height()
+            gap = 8
+            if (x < ix + iw + gap and x + w + gap > ix
+                    and y < iy + ih + gap and y + h + gap > iy):
+                y = iy - h - gap
+                if y < geo.y() + 8:
+                    y = min(geo.bottom() - h - 8, iy + ih + gap)
+        self.move(int(x), int(y))
+
+    def reposition(self) -> None:
+        self._reposition()
 
     def schedule_hide(self, delay_ms: int = 700) -> None:
         """Hide after the reply finishes, unless new speech/AI activity arrives."""
@@ -1640,10 +1692,7 @@ class FloatingTranscriptWindow(QWidget):
 
     def show_window(self) -> None:
         self._hide_timer.stop()
-        if not self._placed:
-            geo = QGuiApplication.primaryScreen().availableGeometry()
-            self.move(max(geo.x() + 12, geo.right() - self.width() - 22), geo.y() + 78)
-            self._placed = True
+        self._reposition()
         self.show()
         self.raise_()
 
@@ -1933,6 +1982,18 @@ class SettingsWindow(QWidget):
         self.barge_chk = QCheckBox("播放回答时允许语音打断（建议戴耳机）")
         self.barge_chk.toggled.connect(self._on_barge)
         ll.addWidget(self.barge_chk)
+        cap_row = QHBoxLayout()
+        cap_row.setSpacing(8)
+        cap_label = QLabel("字幕位置")
+        cap_label.setStyleSheet("color:#a5aad6; font-size:12px;")
+        cap_row.addWidget(cap_label)
+        self.caption_pos_combo = QComboBox()
+        self.caption_pos_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        for value, label in CAPTION_POSITION_CHOICES:
+            self.caption_pos_combo.addItem(label, value)
+        self.caption_pos_combo.currentIndexChanged.connect(self._on_caption_position)
+        cap_row.addWidget(self.caption_pos_combo, 1)
+        ll.addLayout(cap_row)
         hint = QLabel("旁音过滤：Silero VAD + DeepSeek 语音命令判别会忽略纯闲聊/音乐/噪声，混入的旁人说话只提取你的命令；"
                       "唤醒词门控只处理含“小飞/SkyDive”的语音。使用悬浮输入框时 AI 临时暂停，未发送隐藏自动继续，"
                       "发送文字则新命令替换原任务。快捷键可在“快捷键”里自定义。")
@@ -2005,6 +2066,9 @@ class SettingsWindow(QWidget):
             self._sync_devices()
             self.wake_chk.setChecked(bool(app.wake_required))
             self.barge_chk.setChecked(bool(app.barge_in_voice))
+            pos_idx = self.caption_pos_combo.findData(getattr(app, "caption_position", "bottom_center"))
+            if pos_idx >= 0:
+                self.caption_pos_combo.setCurrentIndex(pos_idx)
             self.allow_chk.setChecked(bool(app.screen.get("allow_input")))
             self._sync_screen()
             self._sync_metrics()
@@ -2074,6 +2138,10 @@ class SettingsWindow(QWidget):
         if not self._updating:
             self.app.on_barge_changed(bool(checked))
 
+    def _on_caption_position(self, _index: int) -> None:
+        if not self._updating:
+            self.app.set_caption_position(str(self.caption_pos_combo.currentData() or "bottom_center"))
+
     def _on_allow(self, checked: bool) -> None:
         if not self._updating:
             self.app.on_allow_changed(bool(checked))
@@ -2096,6 +2164,7 @@ class SkyDiveWindow(QWidget):
         self.log = logging.getLogger("skydive.desktop")
         self.prefs = DesktopPreferences()
         self.hotkeys: dict[str, str] = sanitize_hotkeys(self.prefs.get("hotkeys"))
+        self.caption_position = sanitize_caption_position(self.prefs.get("caption_position"))
         self._hotkey_capture = False
         self._prefs_restore_started = False
         self._restore_mic_pending = False
@@ -2245,7 +2314,11 @@ class SkyDiveWindow(QWidget):
         b.addStretch(1)
         self.input_btn = _icon_button("⌨", "打字输入", self.on_toggle_input)
         self.transcript_btn = _icon_button("CC", "实时字幕悬浮窗（识别文字 + AI 回复）", self.on_toggle_transcript)
-        self.settings_btn = _icon_button("⚙", "设置（麦克风 / 屏幕共享 / 权限）", self.open_settings)
+        # Labeled, slightly larger than the round icons so it is easy to find.
+        self.settings_btn = GlowButton("⚙ 设置", kind="glass", small=True)
+        self.settings_btn.setToolTip("设置（麦克风 / 屏幕共享 / 权限 / 字幕位置）")
+        self.settings_btn.setFixedWidth(92)
+        self.settings_btn.clicked.connect(self.open_settings)
         b.addWidget(self.input_btn)
         b.addWidget(self.transcript_btn)
         b.addWidget(self.settings_btn)
@@ -2343,6 +2416,13 @@ class SkyDiveWindow(QWidget):
             self.input_btn.set_kind("accent" if visible else "ghost")
         except Exception:
             pass
+        # When the text input opens/closes at bottom-center, move the caption above it
+        # (or restore its configured position) so the two never overlap.
+        try:
+            if hasattr(self, "transcript_window"):
+                QTimer.singleShot(0, self.transcript_window.reposition)
+        except Exception:
+            pass
 
     def _sync_transcript_button(self, visible: bool) -> None:
         try:
@@ -2370,6 +2450,14 @@ class SkyDiveWindow(QWidget):
     def hide_transcript_by_user(self) -> None:
         self._transcript_user_closed = True
         self.transcript_window.hide()
+
+    def set_caption_position(self, value: str) -> None:
+        self.caption_position = sanitize_caption_position(value)
+        self.prefs.update(caption_position=self.caption_position)
+        try:
+            self.transcript_window.reposition()
+        except Exception:
+            pass
 
     def on_mic_click(self) -> None:
         if not self.ready:

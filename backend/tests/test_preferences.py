@@ -76,3 +76,14 @@ def test_preferences_hotkeys_roundtrip_and_sanitize(tmp_path, monkeypatch):
     assert p.get("hotkeys")["ptt"] == DEFAULT_HOTKEYS["ptt"]
     assert p.get("hotkeys")["text_input"] == DEFAULT_HOTKEYS["text_input"]
     assert p.get("hotkeys")["resume_ai"] == DEFAULT_HOTKEYS["resume_ai"]
+
+
+def test_caption_position_defaults_roundtrip_and_invalid_fallback(tmp_path, monkeypatch):
+    monkeypatch.delenv("SKYDIVE_DESKTOP_PREFS_PATH", raising=False)
+    path = tmp_path / "caption_prefs.json"
+    prefs = DesktopPreferences(path)
+    assert prefs.get("caption_position") == "bottom_center"
+    prefs.update(caption_position="top_right")
+    assert DesktopPreferences(path).get("caption_position") == "top_right"
+    prefs.update(caption_position="somewhere_bad")
+    assert prefs.get("caption_position") == "bottom_center"

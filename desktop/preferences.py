@@ -27,8 +27,21 @@ DEFAULTS: dict[str, Any] = {
     "mic_device_name": "",
     "mic_device_index": None,
     "hotkeys": dict(DEFAULT_HOTKEYS),
+    "caption_position": "bottom_center",
 }
 _BOOL_KEYS = ("mic_on", "wake_required", "barge_in_voice", "screen_shared", "allow_input")
+CAPTION_POSITION_CHOICES: list[tuple[str, str]] = [
+    ("bottom_center", "底部居中（默认）"),
+    ("top_center", "顶部居中"),
+    ("top_right", "右上角"),
+    ("bottom_right", "右下角"),
+]
+CAPTION_POSITION_VALUES = {value for value, _label in CAPTION_POSITION_CHOICES}
+DEFAULT_CAPTION_POSITION = "bottom_center"
+
+
+def sanitize_caption_position(value: Any) -> str:
+    return value if isinstance(value, str) and value in CAPTION_POSITION_VALUES else DEFAULT_CAPTION_POSITION
 
 
 def _sanitize(raw: dict[str, Any]) -> dict[str, Any]:
@@ -48,6 +61,7 @@ def _sanitize(raw: dict[str, Any]) -> dict[str, Any]:
         out["mic_device_index"] = idx
     if not out["screen_shared"]:
         out["allow_input"] = False
+    out["caption_position"] = sanitize_caption_position(raw.get("caption_position"))
     return out
 
 
