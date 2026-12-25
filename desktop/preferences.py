@@ -13,6 +13,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from .hotkeys import DEFAULT_HOTKEYS, sanitize_hotkeys
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PATH = ROOT / "data" / "desktop_preferences.json"
 
@@ -24,12 +26,14 @@ DEFAULTS: dict[str, Any] = {
     "allow_input": False,
     "mic_device_name": "",
     "mic_device_index": None,
+    "hotkeys": dict(DEFAULT_HOTKEYS),
 }
 _BOOL_KEYS = ("mic_on", "wake_required", "barge_in_voice", "screen_shared", "allow_input")
 
 
 def _sanitize(raw: dict[str, Any]) -> dict[str, Any]:
     out = dict(DEFAULTS)
+    out["hotkeys"] = sanitize_hotkeys(raw.get("hotkeys") if isinstance(raw, dict) else None)
     if not isinstance(raw, dict):
         return out
     for key in _BOOL_KEYS:

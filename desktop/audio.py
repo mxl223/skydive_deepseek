@@ -17,6 +17,7 @@ class PcmPlayer:
         self._chunks: collections.deque[np.ndarray] = collections.deque()
         self._current = np.zeros(0, dtype=np.int16)
         self._offset = 0
+        self._paused = False
         self._stream: sd.OutputStream | None = None
         self.error: str | None = None
 
@@ -35,6 +36,10 @@ class PcmPlayer:
 
     def _callback(self, outdata, frames, time_info, status) -> None:  # PortAudio thread
         out = outdata[:, 0]
+        with self._lock:
+            if self._paused:
+                out[:] = 0
+                return
         filled = 0
         with self._lock:
             while filled < frames:
@@ -62,6 +67,20 @@ class PcmPlayer:
             self._chunks.clear()
             self._current = np.zeros(0, dtype=np.int16)
             self._offset = 0
+            self._paused = False
+
+    def pause(self) -> None:
+        """Silence output immediately without dropping queued/current audio."""
+        with self._lock:
+            self._paused = True
+
+    def resume(self) -> None:
+        with self._lock:
+            self._paused = False
+
+    def paused(self) -> bool:
+        with self._lock:
+            return self._paused
 
     def is_playing(self) -> bool:
         with self._lock:

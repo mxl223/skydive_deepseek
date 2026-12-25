@@ -38,6 +38,8 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, 
                                QFormLayout, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QScrollArea,
                                QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget)
 
+from desktop.hotkeys import (ACTIONS, DEFAULT_HOTKEYS, normalize_hotkey, parse_hotkey,  # noqa: E402
+                             sanitize_hotkeys)
 from desktop.preferences import DesktopPreferences  # noqa: E402
 
 BG = "#070813"
@@ -54,22 +56,72 @@ FONT = "Microsoft YaHei UI"
 
 
 class GlobalHotkey(QObject):
-    """System-wide Ctrl+Alt+Space: summon the floating text input and preempt AI actions."""
+    """User-configurable global shortcuts, with press/release polling for hold-to-talk."""
 
-    activated = Signal()
-    HOTKEY_ID = 0x5344  # 'SD'
+    triggered = Signal(str)               # ptt_down / ptt_up / toggle_mic / text_input / resume_ai
+    registration_changed = Signal(object)
+    HOTKEY_BASE = 0x5340
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
+        self._bindings: dict[str, str] = {}
         self._thread: threading.Thread | None = None
         self._thread_id = 0
+        self._running = False
+        self._registrations: dict[str, bool] = {}
         self.registered = False
+
+    def configure(self, bindings: dict[str, str]) -> None:
+        clean = sanitize_hotkeys(bindings)
+        if clean == self._bindings and self._thread is not None and self._thread.is_alive():
+            return
+        self.stop()
+        self._bindings = clean
+        self.start()
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
-        self._thread = threading.Thread(target=self._run, name="skydive-hotkey", daemon=True)
+        self._running = True
+        self._thread = threading.Thread(target=self._run, name="skydive-hotkeys", daemon=True)
         self._thread.start()
+
+    def stop(self) -> None:
+        self._running = False
+        thread = self._thread
+        if thread is None or not thread.is_alive():
+            self._thread = None
+            self.registered = False
+            return
+        tid = int(self._thread_id or 0)
+        if tid:
+            try:
+                import ctypes
+                ctypes.windll.user32.PostThreadMessageW(tid, 0x0012, 0, 0)  # WM_QUIT
+            except Exception:
+                pass
+        thread.join(timeout=0.7)
+        self._thread = None
+        self.registered = False
+
+    @staticmethod
+    def _vk_down(user32, vk: int) -> bool:
+        try:
+            return bool(user32.GetAsyncKeyState(int(vk)) & 0x8000)
+        except Exception:
+            return False
+
+    @classmethod
+    def _mods_down(cls, user32, mods: int) -> bool:
+        if mods & 0x0002 and not (cls._vk_down(user32, 0x11) or cls._vk_down(user32, 0xA2) or cls._vk_down(user32, 0xA3)):
+            return False
+        if mods & 0x0001 and not (cls._vk_down(user32, 0x12) or cls._vk_down(user32, 0xA4) or cls._vk_down(user32, 0xA5)):
+            return False
+        if mods & 0x0004 and not (cls._vk_down(user32, 0x10) or cls._vk_down(user32, 0xA0) or cls._vk_down(user32, 0xA1)):
+            return False
+        if mods & 0x0008 and not (cls._vk_down(user32, 0x5B) or cls._vk_down(user32, 0x5C)):
+            return False
+        return True
 
     def _run(self) -> None:
         import ctypes
@@ -81,36 +133,63 @@ class GlobalHotkey(QObject):
             user32.RegisterHotKey.argtypes = (wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT)
             user32.RegisterHotKey.restype = wintypes.BOOL
             user32.UnregisterHotKey.argtypes = (wintypes.HWND, ctypes.c_int)
+            user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
+            user32.GetAsyncKeyState.restype = ctypes.c_short
+            user32.PeekMessageW.argtypes = (ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+                                            wintypes.UINT, wintypes.UINT, wintypes.UINT)
+            user32.PeekMessageW.restype = wintypes.BOOL
             self._thread_id = int(kernel32.GetCurrentThreadId())
-            # MOD_ALT | MOD_CONTROL | MOD_NOREPEAT, VK_SPACE
-            mods = 0x0001 | 0x0002 | 0x4000
-            self.registered = bool(user32.RegisterHotKey(None, self.HOTKEY_ID, mods, 0x20))
-            if not self.registered:
-                return
+            id_to_action: dict[int, str] = {}
+            ptt_keys: tuple[int, int] | None = None
+            regs: dict[str, bool] = {}
+            for i, action in enumerate(ACTIONS):
+                parsed = parse_hotkey(self._bindings.get(action, ""))
+                if parsed is None:
+                    continue
+                mods, vk = parsed
+                hid = self.HOTKEY_BASE + i
+                ok = bool(user32.RegisterHotKey(None, hid, mods | 0x4000, vk))
+                regs[action] = ok
+                if ok:
+                    id_to_action[hid] = action
+                if action == "ptt":
+                    ptt_keys = (mods, vk)
+            self._registrations = dict(regs)
+            self.registered = any(regs.values())
+            self.registration_changed.emit({
+                "registered": self.registered, "details": dict(regs),
+                "bindings": dict(self._bindings),
+            })
             msg = wintypes.MSG()
-            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                if msg.message == 0x0312:  # WM_HOTKEY
-                    self.activated.emit()
+            ptt_held = False
+            while self._running:
+                while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):  # PM_REMOVE
+                    if int(msg.message) == 0x0312:  # WM_HOTKEY
+                        action = id_to_action.get(int(msg.wParam))
+                        if action and action != "ptt":
+                            self.triggered.emit(action)
+                if ptt_keys is not None:
+                    mods, vk = ptt_keys
+                    down = self._vk_down(user32, vk) and self._mods_down(user32, mods)
+                    if down and not ptt_held:
+                        ptt_held = True
+                        self.triggered.emit("ptt_down")
+                    elif not down and ptt_held:
+                        ptt_held = False
+                        self.triggered.emit("ptt_up")
+                time.sleep(0.015)
         except Exception:
             pass
         finally:
-            if self.registered:
-                try:
-                    user32.UnregisterHotKey(None, self.HOTKEY_ID)
-                except Exception:
-                    pass
+            try:
+                for i, action in enumerate(ACTIONS):
+                    if self._registrations.get(action):
+                        user32.UnregisterHotKey(None, self.HOTKEY_BASE + i)
+            except Exception:
+                pass
             self.registered = False
-
-    def stop(self) -> None:
-        thread = self._thread
-        if thread is None or not thread.is_alive():
-            return
-        try:
-            import ctypes
-            ctypes.windll.user32.PostThreadMessageW(int(self._thread_id), 0x0012, 0, 0)  # WM_QUIT
-        except Exception:
-            pass
-        thread.join(timeout=0.5)
+            self._running = False
+            self._thread_id = 0
 
 
 def setup_logging() -> None:
@@ -835,9 +914,9 @@ class FloatingInputWindow(QWidget):
         title = QLabel("文字输入")
         title.setStyleSheet("color:#eef0ff; font-size:13px; font-weight:700;")
         top.addWidget(title)
-        hint = QLabel("Ctrl+Alt+Space 呼出/打断 · Enter 发送 · Esc 收起")
-        hint.setStyleSheet("color:#8c90bb; font-size:11px;")
-        top.addWidget(hint)
+        self.hint_label = QLabel("Ctrl+Alt+Space 呼出/暂停 · Enter 发送 · Esc 收起")
+        self.hint_label.setStyleSheet("color:#8c90bb; font-size:11px;")
+        top.addWidget(self.hint_label)
         top.addStretch(1)
         self.close_btn = _icon_button("✕", "收起文字输入", self.hide)
         top.addWidget(self.close_btn)
@@ -855,16 +934,21 @@ class FloatingInputWindow(QWidget):
         row.addWidget(self.edit, 1)
         self.send_btn = GlowButton("发送", kind="accent", small=True)
         self.send_btn.setFixedWidth(84)
+        self.send_btn.setFocusPolicy(Qt.NoFocus)
         self.send_btn.clicked.connect(self.send)
         row.addWidget(self.send_btn)
         lay.addLayout(row)
         self.stage.installEventFilter(self)
         self._top.installEventFilter(self)
+        self._sending = False
         self.hide()
 
     def eventFilter(self, obj, event) -> bool:
         if obj is self.edit and event.type() == QEvent.Type.FocusIn:
-            self.app.preempt_ai_for_user_input()
+            self.app.pause_ai_for_user_input(force=True)
+            return False
+        if obj is self.edit and event.type() == QEvent.Type.FocusOut and not self._sending:
+            self.app.resume_ai_for_user_input()
             return False
         if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.LeftButton:
             if obj is self.stage or obj is self._top:
@@ -878,23 +962,34 @@ class FloatingInputWindow(QWidget):
         return super().eventFilter(obj, event)
 
     def _on_user_edited(self, _text: str) -> None:
-        # Any real physical typing in the floating input takes priority over AI actions.
-        self.app.preempt_ai_for_user_input()
+        # Typing pauses the AI temporarily; hiding without sending resumes the same task.
+        self.app.pause_ai_for_user_input(force=True)
 
     def send(self) -> None:
         text = self.edit.text().strip()
         if not text:
             return
+        self._sending = True
         self.edit.clear()
-        self.app.submit_text(text)
-        self.edit.setFocus(Qt.OtherFocusReason)
+        try:
+            self.app.submit_text(text)
+        finally:
+            self._sending = False
+        # User-requested: a submitted text command closes the floating box. The typed
+        # command replaces any paused task; if the user instead hides without sending,
+        # hideEvent/FocusOut resumes the original task.
+        self.hide()
+
+    def set_hotkey_hint(self, accelerator: str) -> None:
+        key = (accelerator or "Ctrl+Alt+Space").strip() or "未设置"
+        self.hint_label.setText(f"{key} 呼出/暂停 · Enter 发送 · Esc 收起")
 
     def _place(self) -> None:
         geo = QGuiApplication.primaryScreen().availableGeometry()
         self.move(geo.x() + (geo.width() - self.width()) // 2, geo.bottom() - self.height() - 22)
 
     def show_floating(self) -> None:
-        self.app.preempt_ai_for_user_input()
+        self.app.pause_ai_for_user_input(force=True)
         self._place()
         self.show()
         self.raise_()
@@ -922,6 +1017,8 @@ class FloatingInputWindow(QWidget):
 
     def hideEvent(self, event) -> None:
         super().hideEvent(event)
+        if not self._sending:
+            self.app.resume_ai_for_user_input()
         self.visibilityChanged.emit(False)
 
 
@@ -1016,7 +1113,7 @@ class ApiSettingsWindow(QWidget):
         actions.addWidget(self.test_btn)
         actions.addWidget(self.save_btn)
         actions.addStretch(1)
-        note = QLabel("支持环境变量 .env 作为后备")
+        note = QLabel("保存成功后自动关闭 · 支持环境变量 .env 作为后备")
         note.setStyleSheet("color:#7f83ad; font-size:11px;")
         actions.addWidget(note)
         root.addLayout(actions)
@@ -1079,7 +1176,9 @@ class ApiSettingsWindow(QWidget):
         self.app.info["model"] = cfg["model"]
         self.app._update_metrics_text()
         self._set_status("已保存并立即生效：模型 " + cfg["model"] + "。密钥保存在本机 data/api_config.json，不会进入 Git。")
-        self.app.show_toast("API 设置已保存，下一轮对话即可使用。", 2400)
+        self.app.show_toast("API 设置已保存并生效，下一轮对话即可使用。", 2400)
+        # User-requested: clicking save/apply means setup is done; close this window.
+        self.hide()
 
     def test_connection(self) -> None:
         try:
@@ -1359,6 +1458,206 @@ class SkillsWindow(QWidget):
         self._set_status(("已卸载：" + name) if ok else "卸载失败：未找到技能目录", error=not ok)
 
 
+class HotkeyEdit(QLineEdit):
+    """Read-only shortcut field that records the next non-modifier key combination."""
+
+    captured = Signal(str)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setReadOnly(True)
+        self.setAlignment(Qt.AlignCenter)
+        self.setPlaceholderText("点击后按下快捷键…")
+        self.setMinimumHeight(32)
+        self.setStyleSheet(
+            "QLineEdit { color:#f1eeff; background: rgba(255,255,255,14); border:1px solid rgba(165,180,255,62);"
+            " border-radius:10px; padding:4px 8px; font-size:12px; selection-background-color:#7d66ef; }"
+            "QLineEdit:focus { border:1px solid #b19bff; background: rgba(155,130,255,24); }"
+        )
+
+    def keyPressEvent(self, event) -> None:
+        from PySide6.QtCore import Qt as _Qt
+        key = int(event.key())
+        mods = event.modifiers()
+        if key in {_Qt.Key_Control, _Qt.Key_Alt, _Qt.Key_Shift, _Qt.Key_Meta, _Qt.Key_AltGr, _Qt.Key_unknown}:
+            return
+        if key == _Qt.Key_Escape:
+            self.clearFocus()
+            return
+        mod_mask = _Qt.ControlModifier | _Qt.AltModifier | _Qt.ShiftModifier | _Qt.MetaModifier
+        if key in {_Qt.Key_Backspace, _Qt.Key_Delete} and not (mods & mod_mask):
+            self.setText("")
+            self.captured.emit("")
+            self.clearFocus()
+            return
+        parts: list[str] = []
+        if mods & _Qt.ControlModifier:
+            parts.append("Ctrl")
+        if mods & _Qt.AltModifier:
+            parts.append("Alt")
+        if mods & _Qt.ShiftModifier:
+            parts.append("Shift")
+        if mods & _Qt.MetaModifier:
+            parts.append("Win")
+        name: str | None = None
+        for i in range(1, 25):
+            if key == int(getattr(_Qt, f"Key_F{i}")):
+                name = f"F{i}"
+                break
+        if name is None and int(_Qt.Key_A) <= key <= int(_Qt.Key_Z):
+            name = chr(key)
+        if name is None and int(_Qt.Key_0) <= key <= int(_Qt.Key_9):
+            name = chr(key)
+        if name is None:
+            simple = {
+                _Qt.Key_Space: "Space", _Qt.Key_Tab: "Tab", _Qt.Key_Return: "Enter",
+                _Qt.Key_Enter: "Enter", _Qt.Key_Backspace: "Backspace", _Qt.Key_Delete: "Delete",
+                _Qt.Key_Insert: "Insert", _Qt.Key_Home: "Home", _Qt.Key_End: "End",
+                _Qt.Key_PageUp: "PageUp", _Qt.Key_PageDown: "PageDown",
+                _Qt.Key_Up: "Up", _Qt.Key_Down: "Down", _Qt.Key_Left: "Left", _Qt.Key_Right: "Right",
+                _Qt.Key_Pause: "Pause", _Qt.Key_Print: "PrintScreen",
+            }
+            name = simple.get(key)
+        if name is None:
+            text = (event.text() or "").strip()
+            if len(text) == 1 and text in ",./;'[]\\-=`":
+                name = text
+        if name is None:
+            return
+        combo = normalize_hotkey("+".join(parts + [name]))
+        if combo is None:
+            # A bare letter/digit is not a valid global shortcut.
+            self.setToolTip("快捷键至少需要一个 Ctrl/Alt/Shift/Win 修饰键，或使用 F1–F24。")
+            return
+        self.setText(combo)
+        self.captured.emit(combo)
+        self.clearFocus()
+
+
+class ShortcutsWindow(QWidget):
+    """User-editable global shortcuts for push-to-talk, mic toggle, text input and resume."""
+
+    def __init__(self, app: "SkyDiveWindow") -> None:
+        super().__init__(None, Qt.FramelessWindowHint | Qt.Window)
+        self.app = app
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setWindowTitle("SkyDive 快捷键设置")
+        self.setWindowIcon(QIcon(str(ROOT / "assets" / "skydive.ico")))
+        self.setFixedSize(620, 480)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 14, 14, 14)
+        self.stage = StageFrame()
+        outer.addWidget(self.stage)
+        root = QVBoxLayout(self.stage)
+        root.setContentsMargins(22, 16, 22, 18)
+        root.setSpacing(10)
+
+        head = QHBoxLayout()
+        title = QLabel("⌨ 快捷键设置")
+        title.setStyleSheet("color:#f0edff; font-size:20px; font-weight:700;")
+        head.addWidget(title)
+        head.addStretch(1)
+        head.addWidget(_icon_button("✕", "关闭快捷键设置", self.hide))
+        root.addLayout(head)
+
+        intro = QLabel("点击右侧输入框，直接按下新的组合键（需带 Ctrl / Alt / Shift / Win，或使用 F1–F24）。"
+                       "按 Backspace 可清空为“未设置”。所有快捷键立即保存到本机设置。")
+        intro.setWordWrap(True)
+        intro.setStyleSheet("color:#8f93bc; font-size:11px;")
+        root.addWidget(intro)
+
+        self.edits: dict[str, HotkeyEdit] = {}
+        descs = {
+            "ptt": "按住说话：按住快捷键期间才开始录音，松开结束。",
+            "toggle_mic": "打开/关闭麦克风：按一下切换持续监听（“开始对话 / 暂停聆听”）。",
+            "text_input": "文字输入：按一下弹出悬浮输入框，Enter 发送后自动收起。",
+            "resume_ai": "恢复 AI：输入框未发送就隐藏时自动恢复；也可以按这个快捷键手动恢复。",
+        }
+        for action, label in ACTIONS.items():
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            textcol = QVBoxLayout()
+            textcol.setSpacing(1)
+            lab = QLabel(label)
+            lab.setStyleSheet("color:#e5e2ff; font-size:13px; font-weight:600;")
+            textcol.addWidget(lab)
+            desc = QLabel(descs.get(action, ""))
+            desc.setWordWrap(True)
+            desc.setStyleSheet("color:#8286b0; font-size:10px;")
+            textcol.addWidget(desc)
+            row.addLayout(textcol, 1)
+            edit = HotkeyEdit()
+            edit.setFixedWidth(190)
+            self.edits[action] = edit
+            row.addWidget(edit)
+            root.addLayout(row)
+
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        self.status.setStyleSheet("color:#8f93bc; font-size:11px;")
+        root.addWidget(self.status)
+        root.addStretch(1)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        reset_btn = GlowButton("恢复默认", kind="ghost", small=True)
+        reset_btn.clicked.connect(self._restore_defaults)
+        buttons.addWidget(reset_btn)
+        cancel_btn = GlowButton("关闭", kind="ghost", small=True)
+        cancel_btn.clicked.connect(self.hide)
+        buttons.addWidget(cancel_btn)
+        save_btn = GlowButton("保存并应用", kind="accent", small=True)
+        save_btn.clicked.connect(self.save)
+        buttons.addWidget(save_btn)
+        root.addLayout(buttons)
+
+    def load_values(self) -> None:
+        hs = sanitize_hotkeys(self.app.hotkeys)
+        for action, edit in self.edits.items():
+            edit.setText(hs.get(action, ""))
+            edit.setPlaceholderText("未设置（点击后按快捷键）" if not hs.get(action) else "点击后按下快捷键…")
+        self.status.setText("")
+
+    def _restore_defaults(self) -> None:
+        for action, edit in self.edits.items():
+            edit.setText(DEFAULT_HOTKEYS.get(action, ""))
+        self.status.setText("已填入默认快捷键；点击“保存并应用”后生效。")
+        self.status.setStyleSheet("color:#8f93bc; font-size:11px;")
+
+    def save(self) -> None:
+        values: dict[str, str] = {}
+        for action, edit in self.edits.items():
+            value = edit.text().strip()
+            if value:
+                normalized = normalize_hotkey(value)
+                if normalized is None:
+                    self.status.setText(f"“{ACTIONS[action]}”的快捷键无效：需要 Ctrl/Alt/Shift/Win 加一个键，或 F1–F24。")
+                    self.status.setStyleSheet("color:#ff9fb2; font-size:11px;")
+                    return
+                value = normalized
+            values[action] = value
+        used: dict[str, str] = {}
+        for action, value in values.items():
+            if not value:
+                continue
+            if value in used:
+                self.status.setText(f"快捷键 {value} 重复了（{ACTIONS[used[value]]} 与 {ACTIONS[action]}），请换一个。")
+                self.status.setStyleSheet("color:#ff9fb2; font-size:11px;")
+                return
+            used[value] = action
+        self.app.update_hotkeys(values)
+        self.hide()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.load_values()
+        self.app.set_hotkey_capture(True)
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self.app.set_hotkey_capture(False)
+
+
 class SettingsWindow(QWidget):
     def __init__(self, app: "SkyDiveWindow") -> None:
         super().__init__(None, Qt.FramelessWindowHint | Qt.Window)
@@ -1394,6 +1693,9 @@ class SettingsWindow(QWidget):
         self.skills_btn = GlowButton("技能管理", kind="ghost", small=True)
         self.skills_btn.clicked.connect(self.app.open_skills)
         head.addWidget(self.skills_btn)
+        self.shortcuts_btn = GlowButton("快捷键", kind="ghost", small=True)
+        self.shortcuts_btn.clicked.connect(self.app.open_shortcuts)
+        head.addWidget(self.shortcuts_btn)
         close_btn = _icon_button("✕", "关闭设置", self.app.close_settings)
         head.addWidget(close_btn)
         root.addLayout(head)
@@ -1433,8 +1735,9 @@ class SettingsWindow(QWidget):
         self.barge_chk = QCheckBox("播放回答时允许语音打断（建议戴耳机）")
         self.barge_chk.toggled.connect(self._on_barge)
         ll.addWidget(self.barge_chk)
-        hint = QLabel("旁音过滤：Silero VAD 只捕捉人声。开启唤醒词门控后，未喊唤醒词的旁人说话会被忽略；"
-                      "按住“按住说话”始终直接识别。暂停聆听会立即丢弃正在录的半句话。")
+        hint = QLabel("旁音过滤：Silero VAD + DeepSeek 语音命令判别会忽略纯闲聊/音乐/噪声，混入的旁人说话只提取你的命令；"
+                      "唤醒词门控只处理含“小飞/SkyDive”的语音。使用悬浮输入框时 AI 临时暂停，未发送隐藏自动继续，"
+                      "发送文字则新命令替换原任务。快捷键可在“快捷键”里自定义。")
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#8689b2; font-size:11px; line-height:1.45;")
         ll.addWidget(hint)
@@ -1594,6 +1897,8 @@ class SkyDiveWindow(QWidget):
         super().__init__(None, Qt.FramelessWindowHint | Qt.Window)
         self.log = logging.getLogger("skydive.desktop")
         self.prefs = DesktopPreferences()
+        self.hotkeys: dict[str, str] = sanitize_hotkeys(self.prefs.get("hotkeys"))
+        self._hotkey_capture = False
         self._prefs_restore_started = False
         self._restore_mic_pending = False
         self._restore_share_waiting = False
@@ -1644,6 +1949,7 @@ class SkyDiveWindow(QWidget):
         self.settings_window: SettingsWindow | None = None
         self.skills_window: SkillsWindow | None = None
         self.api_window: ApiSettingsWindow | None = None
+        self.shortcuts_window: ShortcutsWindow | None = None
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(self._hide_toast)
@@ -1657,9 +1963,11 @@ class SkyDiveWindow(QWidget):
         self._tray_notice_shown = False
         self._setup_tray()
         self._last_typing_preempt = 0.0
+        self._input_pause_sent = False
         self._hotkey = GlobalHotkey(self)
-        self._hotkey.activated.connect(self.on_global_hotkey)
-        self._hotkey.start()
+        self._hotkey.triggered.connect(self.on_hotkey_action)
+        self._hotkey.registration_changed.connect(self._on_hotkey_registration)
+        self._apply_hotkeys()
         self._place_center()
         self._set_state("idle")
         self._show_loading_pill()
@@ -1780,22 +2088,40 @@ class SkyDiveWindow(QWidget):
         text = (text or "").strip()
         if not text:
             return
+        # A submitted textual command replaces the paused turn; the subsequent hide
+        # must not emit a resume for the old task.
+        self._input_pause_sent = False
         self.backend.post({"type": "user_text", "text": text})
 
-    def preempt_ai_for_user_input(self, force: bool = False) -> None:
-        """Typing / summoning the floating input pauses the current AI turn immediately."""
+    def pause_ai_for_user_input(self, force: bool = False) -> None:
+        """Temporarily pause the running AI turn while the floating text box is in use."""
+        already = getattr(self, "_input_pause_sent", False)
+        self._input_pause_sent = True
+        if not already or force:
+            self.backend.post({"type": "pause_ai"})
         busy = self.ui_state in ("thinking", "speaking") or self.active_turn_id is not None
         if not busy:
             return
         now = time.monotonic()
-        if not force and now - getattr(self, "_last_typing_preempt", 0.0) < 0.8:
+        if now - getattr(self, "_last_typing_preempt", 0.0) < 1.0:
             return
         self._last_typing_preempt = now
-        self.backend.post({"type": "interrupt"})
-        self.show_toast("已暂停 AI 操作，优先接收你的输入", 1800)
+        self.show_toast("AI 已临时暂停，输入结束后继续原任务", 1800)
+
+    def resume_ai_for_user_input(self) -> None:
+        """Resume the paused turn (called when the text box hides/blurs without send)."""
+        if not getattr(self, "_input_pause_sent", False):
+            return
+        self._input_pause_sent = False
+        self.backend.post({"type": "resume_ai"})
+        if self.ui_state in ("thinking", "speaking") or self.active_turn_id is not None:
+            self.show_toast("AI 已恢复执行", 1300)
+
+    # Backward-compatible alias used by older smoke scripts.
+    def preempt_ai_for_user_input(self, force: bool = False) -> None:
+        self.pause_ai_for_user_input(force)
 
     def on_global_hotkey(self) -> None:
-        self.preempt_ai_for_user_input(force=True)
         self.input_window.show_floating()
 
     def on_send(self) -> None:
@@ -1937,6 +2263,87 @@ class SkyDiveWindow(QWidget):
     def close_settings(self) -> None:
         if self.settings_window is not None:
             self.settings_window.hide()
+
+    # ------------------------------------------------------------------ hotkeys
+    def _apply_hotkeys(self) -> None:
+        if getattr(self, "_closing", False):
+            return
+        self.hotkeys = sanitize_hotkeys(self.hotkeys)
+        if getattr(self, "_hotkey_capture", False):
+            return
+        try:
+            self._hotkey.configure(self.hotkeys)
+        except Exception:
+            self.log.exception("configure hotkeys failed")
+        try:
+            from app.screen import set_allowed_hotkeys
+            specs = [p for p in (parse_hotkey(v) for v in self.hotkeys.values()) if p]
+            set_allowed_hotkeys(specs)
+        except Exception:
+            self.log.exception("register allowed hotkeys for input guard failed")
+        try:
+            self.input_window.set_hotkey_hint(self.hotkeys.get("text_input", ""))
+        except Exception:
+            pass
+
+    def set_hotkey_capture(self, active: bool) -> None:
+        """Suspend global hotkeys while the shortcut-recording dialog is open."""
+        self._hotkey_capture = bool(active)
+        if active:
+            try:
+                self._hotkey.stop()
+            except Exception:
+                pass
+        else:
+            self._apply_hotkeys()
+
+    def update_hotkeys(self, values: dict[str, str]) -> None:
+        self.hotkeys = sanitize_hotkeys(values)
+        self.prefs.update(hotkeys=self.hotkeys)
+        self._apply_hotkeys()
+        self.show_toast("快捷键已保存并生效", 2200)
+
+    def _on_hotkey_registration(self, info) -> None:
+        if not isinstance(info, dict):
+            return
+        details = info.get("details") or {}
+        failed = [ACTIONS[a] for a, ok in details.items() if not ok]
+        if failed:
+            self.show_toast("快捷键注册失败（可能被其它程序占用）：" + "、".join(failed)
+                            + "；请到 设置 → 快捷键 更换。", 6000)
+
+    def on_hotkey_action(self, action: str) -> None:
+        if action == "ptt_down":
+            self.on_ptt_down()
+        elif action == "ptt_up":
+            self.on_ptt_up()
+        elif action == "toggle_mic":
+            self.on_mic_click()
+        elif action == "text_input":
+            self.on_global_hotkey()
+        elif action == "resume_ai":
+            self.on_resume_ai_hotkey()
+
+    def on_resume_ai_hotkey(self) -> None:
+        if self.input_window.isVisible():
+            self.input_window.hide()  # hideEvent resumes a paused task
+        else:
+            self.resume_ai_for_user_input()
+
+    def open_shortcuts(self) -> None:
+        if self.shortcuts_window is None:
+            self.shortcuts_window = ShortcutsWindow(self)
+        sw = self.shortcuts_window
+        g = self.geometry()
+        sw.move(g.x() + (g.width() - sw.width()) // 2, g.y() + (g.height() - sw.height()) // 2)
+        sw.show()
+        sw.raise_()
+        sw.activateWindow()
+        sw.load_values()
+
+    def close_shortcuts(self) -> None:
+        if self.shortcuts_window is not None:
+            self.shortcuts_window.hide()
 
     def open_api_settings(self) -> None:
         if self.api_window is None:
@@ -2115,8 +2522,12 @@ class SkyDiveWindow(QWidget):
             self.speech_active = False
             self._set_state("listening" if self.mic_on else "idle")
             heard = ev.get("text") or ""
-            self._set_caption("未命中唤醒词，已忽略" + (f"（听成：“{heard}”）" if heard else "")
-                              + "。说“小飞/SkyDive”、按住说话，或在设置里关闭唤醒词门控。", "#8e91b9")
+            if ev.get("reason") == "not_addressed":
+                self._set_caption("已忽略背景闲聊/音乐或噪声" + (f"（听成：“{heard}”）" if heard else "")
+                                  + "。有需要请直接说命令，或按住说话。", "#8e91b9")
+            else:
+                self._set_caption("未命中唤醒词，已忽略" + (f"（听成：“{heard}”）" if heard else "")
+                                  + "。说“小飞/SkyDive”、按住说话，或在设置里关闭唤醒词门控。", "#8e91b9")
         elif t == "user_text":
             self.chat_view.add_user(ev.get("text", ""))
             self.current_assistant_turn = None
@@ -2382,7 +2793,7 @@ class SkyDiveWindow(QWidget):
         """X / Alt+F4 hides all SkyDive UI but keeps the backend and tray alive."""
         if getattr(self, "_closing", False):
             return
-        for attr in ("settings_window", "skills_window", "input_window"):
+        for attr in ("settings_window", "skills_window", "shortcuts_window", "api_window", "input_window"):
             win = getattr(self, attr, None)
             if win is not None:
                 try:

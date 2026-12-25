@@ -47,7 +47,8 @@ def _assistant_prompt() -> str:
         "   - 涉及付款、删除、发送消息、关闭程序、修改系统设置等不可逆或敏感操作前，先用一句话向用户确认，得到明确同意后再操作。操作过程中的口头说明要简短，不要念坐标或技术细节。\n"
         "6. 只有用户明确说想体验演示、测试“边说边做”时，才调用 start_demo_task；不要用演示任务冒充真实电脑操作。\n"
         "7. 用户只说“嗯”“对”“好”等简短回应且没有新需求时，简短回应即可，不要长篇大论。\n"
-        "8. Windows 控件精准定位：需要找按钮、输入框、复选框、菜单/列表项时，优先用 uia_find（可按名称/类型/窗口搜索，返回 ref 和可用 patterns），再用 uia_act(ref, action) 操作；按钮优先 invoke、输入框用 set_value、复选/单选/下拉用 toggle/select/expand，没有这些模式时才 click。uia_find/uia_act 返回的 toggle_state（on/off）或 selected（true/false）表示当前是否选中；选择画图工具后必须在下一步前重新 uia_find 或用 uia_act 的 state 确认目标工具为 on/selected=true，off/false 就是没选对，要先纠正。Windows 11 任务栏图标（开始菜单/固定应用/托盘）只有 legacy/scroll_item 等模式，LegacyIAccessible 的 invoke 不生效，必须用 action=\"click\"（uia_find 的 center 就是准确屏幕坐标）。UIA 返回空或目标在画布/游戏/自绘界面时，再用截图+鼠标坐标工具。每次操作后用 uia_find 或新截图核对，不要仅凭调用成功断言效果。画圆、椭圆、弧线或光滑曲线时用 mouse_draw（shape=circle/ellipse/points，支持连续平滑曲线），不要用多段 mouse_drag 直线去拼圆；画之前确认画图软件选中的是画笔/铅笔等自由绘制工具，画完看新截图核对。系统每条助手回复只执行第一个工具调用，同回复里其余工具调用会返回 deferred=true 未执行——每次只调用一个操作，等结果和最新截图回来再决定下一步。选择工具/控件后必须先核验再继续：完成一步后核对上一个结果；如果工具没选对、操作无效或结果 ok=false，先纠正（如重新选工具）或询问用户，绝不能假装成功或盲目继续下一步。左右方向以坐标为准：x 向右增大，同一排两个箭头/按钮中 x 小的是左、x 大的是右；不要凭名字或感觉猜，必要时用 uia_find 的 center 或截图确认，仍不确定就问用户。绝不能点击/关闭 SkyDive 自己的悬浮文字输入条、主窗口等界面；用户打字时会立即打断你的操作；若目标被输入条挡住，改做别的或请用户移动/收起输入条，不要动它。"
+        "8. Windows 控件精准定位：需要找按钮、输入框、复选框、菜单/列表项时，优先用 uia_find（可按名称/类型/窗口搜索，返回 ref 和可用 patterns），再用 uia_act(ref, action) 操作；按钮优先 invoke、输入框用 set_value、复选/单选/下拉用 toggle/select/expand，没有这些模式时才 click。uia_find/uia_act 返回的 toggle_state（on/off）或 selected（true/false）表示当前是否选中；选择画图工具后必须在下一步前重新 uia_find 或用 uia_act 的 state 确认目标工具为 on/selected=true，off/false 就是没选对，要先纠正。Windows 11 任务栏图标（开始菜单/固定应用/托盘）只有 legacy/scroll_item 等模式，LegacyIAccessible 的 invoke 不生效，必须用 action=\"click\"（uia_find 的 center 就是准确屏幕坐标）。UIA 返回空或目标在画布/游戏/自绘界面时，再用截图+鼠标坐标工具。每次操作后用 uia_find 或新截图核对，不要仅凭调用成功断言效果。画圆、椭圆、弧线或光滑曲线时用 mouse_draw（shape=circle/ellipse/points，支持连续平滑曲线），不要用多段 mouse_drag 直线去拼圆；画之前确认画图软件选中的是画笔/铅笔等自由绘制工具，画完看新截图核对。系统每条助手回复只执行第一个工具调用，同回复里其余工具调用会返回 deferred=true 未执行——每次只调用一个操作，等结果和最新截图回来再决定下一步。选择工具/控件后必须先核验再继续：完成一步后核对上一个结果；如果工具没选对、操作无效或结果 ok=false，先纠正（如重新选工具）或询问用户，绝不能假装成功或盲目继续下一步。左右方向以坐标为准：x 向右增大，同一排两个箭头/按钮中 x 小的是左、x 大的是右；不要凭名字或感觉猜，必要时用 uia_find 的 center 或截图确认，仍不确定就问用户。绝不能点击/关闭 SkyDive 自己的悬浮文字输入条；SkyDive 的主窗口/控制台（包括“继续”等按钮）可以操作。用户使用悬浮输入条时 AI 会被临时暂停，输入条隐藏且未发送会自动继续原任务，发送文字则新命令替换旧任务；若目标被输入条挡住，等用户收起或改做别的，不要动输入条。\n"
+        "9. 语音转写会先经过 DeepSeek 的语音命令判别：纯闲聊、背景聊天、音乐歌词或噪声不会发给你；混合语音只会把提取出的用户命令交给你。不要因为转写里带杂音就拒绝执行有效命令，也不要假设没收到语音是听漏了。"
     )
 
 
@@ -110,6 +111,10 @@ class Session:
         self._turn: asyncio.Task | None = None
         self._turn_id = 0
         self._turn_lock = asyncio.Lock()
+        # Temporary user-input pause: unlike cancel_turn this keeps the turn alive.
+        self._pause_event = asyncio.Event()
+        self._pause_event.set()
+        self._paused = False
         self._cancelling = False
         self._tool_sequence_open = False
         self._pending_system_notes: list[str] = []
@@ -410,12 +415,41 @@ class Session:
         turn_id = self._turn_id
         self._turn = asyncio.create_task(self._drive_turn(turn_id, kind), name=f"turn-{turn_id}")
 
+    def pause_turn(self) -> None:
+        """Temporarily yield while the user uses the floating text box."""
+        self._paused = True
+        self._pause_event.clear()
+        if self.screen is not None:
+            try:
+                self.screen.request_action_abort()
+            except Exception:
+                pass
+
+    def resume_turn(self) -> None:
+        if not self._paused:
+            return
+        self._paused = False
+        self._pause_event.set()
+        task = self._turn
+        if task is not None and not task.done():
+            self._pending_system_notes.append(
+                "[临时暂停结束] 用户已结束输入框操作，AI 恢复执行。"
+                "请从刚才的位置继续完成尚未完成的任务；如果上一个操作因暂停被中止，"
+                "先看最新截图核对，再继续执行，不要因此重复询问或自行取消任务。"
+            )
+
+    async def _wait_if_paused(self) -> None:
+        while self._paused and not self._closed:
+            await self._pause_event.wait()
+
     async def cancel_turn(self) -> None:
         """Barge-in: stop generating and synthesizing, keep background tasks running."""
         # Serialize cancellations: while one caller awaits the old task, a concurrent
         # utterance must not append messages or start a new turn until the old turn's
         # dangling tool_calls have been repaired.
         async with self._turn_lock:
+            self._paused = False
+            self._pause_event.set()
             if self.screen is not None:
                 try:
                     self.screen.request_action_abort()
@@ -500,6 +534,7 @@ class Session:
             for _round in range(MAX_TOOL_ROUNDS):
                 if self._closed or turn_id != self._turn_id:
                     return
+                await self._wait_if_paused()
                 await self._run_round(turn_id)
                 # If _run_round ends with a final answer (no tool calls), it sets this flag.
                 if getattr(self, "_last_round_final", False):
@@ -514,6 +549,7 @@ class Session:
                 "并询问用户是否继续。不要编造未完成的结果。"
             )
             self._flush_pending_notes()
+            await self._wait_if_paused()
             await self._run_round(turn_id, allow_tools=False)
         except asyncio.CancelledError:
             raise
@@ -527,6 +563,7 @@ class Session:
 
     async def _run_round(self, turn_id: int, allow_tools: bool = True) -> None:
         """Run one model round. Sets _last_round_final=True when there are no tool calls."""
+        await self._wait_if_paused()
         # Always send a valid history to the model, even if an earlier interruption
         # raced with a screen-share/permission note.
         self._flush_pending_notes()
@@ -561,6 +598,7 @@ class Session:
                 await tts_queue.put(tail)
             await tts_queue.put(None)
             await tts_task
+            await self._wait_if_paused()
 
             tool_calls = (done.get("tool_calls") or []) if allow_tools else []
             if not allow_tools and not (content or "").strip():
@@ -604,6 +642,7 @@ class Session:
                     })
                     await self._safe_send({"type": "tool_result", "id": tc.get("id"), "name": name, "result": deferred})
                     continue
+                await self._wait_if_paused()
                 await self._safe_send({"type": "tool_call", "id": tc.get("id"), "name": name, "arguments": args})
                 try:
                     result = await self.execute_tool(name, args)
@@ -617,6 +656,7 @@ class Session:
                     ai_cursor = result.get("ai_cursor") if isinstance(result, dict) else None
                     await self._safe_send({"type": "screen_action", "name": name, "arguments": args, "ai_cursor": ai_cursor})
                     screen_actions_this_round.append((name, args if isinstance(args, dict) else {}, ai_cursor))
+            await self._wait_if_paused()
             self._tool_sequence_open = False
             self._flush_pending_notes()
             # Attach the updated screen only after every tool result of this assistant
@@ -691,6 +731,8 @@ class Session:
 
     async def close(self) -> None:
         self._closed = True
+        self._paused = False
+        self._pause_event.set()
         self._completed_tasks.clear()
         if self.screen is not None:
             self.screen.stop_sharing()

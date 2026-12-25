@@ -56,3 +56,23 @@ def test_preferences_env_override_used_by_default(tmp_path, monkeypatch):
     assert path.exists()
     second = DesktopPreferences()
     assert second.get("wake_required") is True and second.get("barge_in_voice") is True
+
+
+def test_preferences_hotkeys_roundtrip_and_sanitize(tmp_path, monkeypatch):
+    monkeypatch.delenv("SKYDIVE_DESKTOP_PREFS_PATH", raising=False)
+    path = tmp_path / "hotkey_prefs.json"
+    prefs = DesktopPreferences(path)
+    from desktop.hotkeys import DEFAULT_HOTKEYS
+    assert prefs.get("hotkeys") == DEFAULT_HOTKEYS
+    prefs.update(hotkeys={"ptt": "Ctrl+Shift+F9", "toggle_mic": "", "text_input": "alt+ctrl+t",
+                          "resume_ai": "Ctrl+Alt+R"})
+    loaded = DesktopPreferences(path)
+    assert loaded.get("hotkeys") == {
+        "ptt": "Ctrl+Shift+F9", "toggle_mic": "", "text_input": "Ctrl+Alt+T", "resume_ai": "Ctrl+Alt+R",
+    }
+    path.write_text(json.dumps({"hotkeys": {"ptt": "bad", "text_input": 123, "resume_ai": None}}),
+                    encoding="utf-8")
+    p = DesktopPreferences(path)
+    assert p.get("hotkeys")["ptt"] == DEFAULT_HOTKEYS["ptt"]
+    assert p.get("hotkeys")["text_input"] == DEFAULT_HOTKEYS["text_input"]
+    assert p.get("hotkeys")["resume_ai"] == DEFAULT_HOTKEYS["resume_ai"]

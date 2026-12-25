@@ -101,6 +101,9 @@ class DesktopBackend:
         # instantly and cancel it, instead of leaving a half sentence to reach the LLM later.
         self._finalize_tasks: set[asyncio.Task] = set()
         self._capture_epoch = 0
+        # Short-lived cache for the DeepSeek voice command/chatter verdict so repeated
+        # lyrics/background lines don't trigger repeated API calls.
+        self._voice_gate_cache: dict[str, tuple[float, bool, str]] = {}
 
         self.metrics = {
             "speech_end_sent_at": None,
@@ -234,6 +237,10 @@ class DesktopBackend:
             await self._ptt_up()
         elif kind == "interrupt":
             await self._interrupt()
+        elif kind == "pause_ai":
+            self._pause_for_user_input()
+        elif kind == "resume_ai":
+            self._resume_after_user_input()
         elif kind == "reset":
             await self._reset()
         elif kind == "set_mic_device":
@@ -308,6 +315,67 @@ class DesktopBackend:
         )
         return any(k in norm for k in wake_keys)
 
+    def _ai_turn_active(self) -> bool:
+        session = self.session
+        try:
+            task = getattr(session, "_turn", None)
+            return task is not None and not task.done()
+        except Exception:
+            return False
+
+    def _voice_gate_context(self) -> str:
+        if self.session is None:
+            return ""
+        from .voice_intent import build_dialog_context
+        return build_dialog_context(self.session.messages)
+
+    async def _voice_resolve_command(self, text: str) -> tuple[bool, str]:
+        """Let DeepSeek decide whether a voice transcript is a command or chatter.
+
+        Returns (accepted, command). For mixed speech the judge extracts only the
+        user's command; pure background chatter/music/noise is ignored. PTT, typed
+        input and wake-word gating are handled by callers before/after this gate.
+        """
+        if not bool(getattr(settings, "voice_intent_gate", True)):
+            return True, text
+        norm = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", text.lower())
+        if not norm:
+            return False, ""
+        active_turn = self._ai_turn_active()
+        key = f"{norm}|{1 if active_turn else 0}"
+        now = time.monotonic()
+        cached = self._voice_gate_cache.get(key)
+        if cached is not None and cached[0] > now:
+            return cached[1], cached[2]
+        from .voice_intent import judge_voice_intent
+        result = await judge_voice_intent(
+            text, self._voice_gate_context(), active_turn=active_turn
+        )
+        confidence = float(result.get("confidence") or 0.0)
+        raw_command = str(result.get("command") or "").strip()
+        accepted = bool(result.get("accept")) and confidence >= 0.55
+        command = raw_command if confidence >= 0.55 and result.get("valid", True) else ""
+        if not accepted and command:
+            # The judge extracted a command but was conservative about accept; trust it.
+            accepted = True
+        if accepted and not command:
+            command = text
+        if not accepted:
+            command = ""
+        log.info(
+            "voice command judge accept=%s conf=%.2f reason=%s raw=%s command=%s",
+            accepted, confidence, str(result.get("reason") or "")[:60],
+            text[:64], command[:64],
+        )
+        # Rejections stay cached briefly to stop repeated song/TV lines from calling
+        # the API every few seconds; acceptances are cached only very briefly.
+        ttl = 5.0 if not accepted else 2.0
+        self._voice_gate_cache[key] = (now + ttl, accepted, command)
+        if len(self._voice_gate_cache) > 200:
+            for old_key in [k for k, value in self._voice_gate_cache.items() if value[0] <= now]:
+                self._voice_gate_cache.pop(old_key, None)
+        return accepted, command
+
     async def _on_text(self, text: str) -> None:
         text = text.strip()
         if not text or self.session is None:
@@ -326,6 +394,20 @@ class DesktopBackend:
         if self.session is not None:
             await self.session.cancel_turn()
         self._emit({"type": "interrupted"})
+
+    def _pause_for_user_input(self) -> None:
+        """Temporarily pause TTS and AI tool execution while the text box is in use."""
+        if self.player is not None:
+            self.player.pause()
+        if self.session is not None:
+            self.session.pause_turn()
+
+    def _resume_after_user_input(self) -> None:
+        """Continue the paused turn when the text box closes without submitting text."""
+        if self.session is not None:
+            self.session.resume_turn()
+        if self.player is not None:
+            self.player.resume()
 
     async def _reset(self) -> None:
         if self.player is not None:
@@ -761,6 +843,25 @@ class DesktopBackend:
                 self.session.user_speaking = False
             log.info("ignored utterance without wake word (%d chars)", len(text))
             return
+        # DeepSeek command-vs-chatter judgment for all voice transcripts (automatic
+        # listening and push-to-talk, including music playing in the room). Pure
+        # chatter/music/noise is ignored without a reply; mixed speech keeps only the
+        # user's command. Typed text never passes through here.
+        if text.strip() and bool(getattr(settings, "voice_intent_gate", True)):
+            accepted, command = await self._voice_resolve_command(text)
+            if epoch != self._capture_epoch:
+                return
+            if not accepted:
+                self._pending_audio_start = None
+                self._emit({"type": "utterance_ignored", "text": text, "reason": "not_addressed"})
+                self._emit({"type": "metrics", "metrics": dict(self.metrics)})
+                if self.session is not None:
+                    self.session.user_speaking = False
+                log.info("ignored background/chatter voice (%d chars)", len(text))
+                return
+            if command.strip() and command.strip() != text.strip():
+                log.info("extracted user command from mixed speech: %s", command[:80])
+                text = command.strip()
         self._emit({
             "type": "asr_final", "text": text, "stream_text": stream_text, "final_text": final_text,
             "refine_ms": refine_ms, "audio_ms": audio_ms,

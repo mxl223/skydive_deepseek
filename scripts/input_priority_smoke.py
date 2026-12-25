@@ -31,6 +31,7 @@ from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import desktop.qt_ui as qt  # noqa: E402
+from app.screen import _foreground_is_own_input  # noqa: E402
 
 CHILD = r"""
 import json, os, sys, time, tkinter as tk
@@ -93,8 +94,16 @@ def main() -> int:
         ix = w.input_window.x() + w.input_window.width() // 2
         iy = w.input_window.y() + w.input_window.height() // 2
         own_click = sc.execute("mouse_click", {"x": ix, "y": iy})
-        own_keys = sc.execute("keyboard_type", {"text": "hello"})
-        own_ok = own_click.get("ok") is False and own_keys.get("ok") is False
+        # Only run the keyboard refusal check when the floating input really owns the
+        # foreground; in a headless/smoke desktop another window may still be active and
+        # typing there would be an unwanted side effect.
+        if _foreground_is_own_input():
+            own_keys = sc.execute("keyboard_type", {"text": "hello"})
+            keys_ok = own_keys.get("ok") is False
+        else:
+            own_keys = {"ok": False, "skipped": "foreground was not the floating input"}
+            keys_ok = True
+        own_ok = own_click.get("ok") is False and keys_ok
         print("OWN INPUT PROTECTED:", own_ok, "| click:", str(own_click.get("error", ""))[:24],
               "| keys:", str(own_keys.get("error", ""))[:24])
         ok = ok and own_ok

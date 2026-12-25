@@ -51,8 +51,52 @@ def _foreground_is_ours() -> bool:
         return False
 
 
+def _window_title(hwnd) -> str:
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        user32.GetWindowTextW(wintypes.HWND(int(hwnd)), buf, 512)
+        return str(buf.value or "").strip()
+    except Exception:
+        return ""
+
+
+PROTECTED_OWN_WINDOW_TITLES = frozenset({"SkyDive 文字输入"})
+
+
+def _is_protected_own_window(title: str, pid: int, own_pid: int | None = None) -> bool:
+    """Only the floating text input stays protected; main console/settings are operable."""
+    return int(pid) == int(os.getpid() if own_pid is None else own_pid) and str(title).strip() in PROTECTED_OWN_WINDOW_TITLES
+
+
+def _is_floating_input_hwnd(hwnd) -> bool:
+    """True only for SkyDive's floating text input bar (still protected)."""
+    try:
+        if not hwnd:
+            return False
+        root = user32.GetAncestor(wintypes.HWND(int(hwnd)), 2)  # GA_ROOT
+        if root:
+            hwnd = root
+        return _is_protected_own_window(_window_title(hwnd), _window_pid(hwnd))
+    except Exception:
+        return False
+
+
+def _foreground_is_own_input() -> bool:
+    """True when the foreground window is the protected floating text input."""
+    try:
+        hwnd = user32.GetForegroundWindow()
+        return bool(hwnd) and _is_floating_input_hwnd(hwnd)
+    except Exception:
+        return False
+
+
 def _point_is_own_window(gx: int, gy: int) -> bool:
-    """True if screen point lands on any SkyDive window (floating input, main, overlay is click-through)."""
+    """True if the point lands on SkyDive's protected floating text input bar.
+
+    Per user request the AI may operate SkyDive's main console/settings windows (e.g.
+    click its own continue button); only the floating input bar stays protected while
+    visible. The input bar also pauses the AI while focused.
+    """
     try:
         pt = wintypes.POINT(int(gx), int(gy))
         user32.WindowFromPoint.argtypes = (wintypes.POINT,)
@@ -60,10 +104,7 @@ def _point_is_own_window(gx: int, gy: int) -> bool:
         hwnd = user32.WindowFromPoint(pt)
         if not hwnd:
             return False
-        root = user32.GetAncestor(hwnd, 2)  # GA_ROOT
-        if root:
-            hwnd = root
-        return _window_pid(hwnd) == os.getpid()
+        return _is_floating_input_hwnd(hwnd)
     except Exception:
         return False
 
@@ -176,6 +217,59 @@ class _KBDLLHOOKSTRUCT(ctypes.Structure):
     ]
 
 
+# Hotkeys allowed through the physical-keyboard guard while the AI holds a typing lease.
+# Populated from the user's configurable shortcuts (set_allowed_hotkeys). Keep the
+# historical Ctrl+Alt+Space default so the guard is safe before the UI configures it.
+_ALLOWED_HOTKEYS: frozenset[tuple[int, int]] = frozenset({(0x0001 | 0x0002, 0x20)})
+_HOTKEY_MODIFIER_VKS = {0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5}
+
+
+def set_allowed_hotkeys(specs: list[tuple[int, int]]) -> None:
+    """Allow the configured global shortcuts through the AI typing guard."""
+    global _ALLOWED_HOTKEYS
+    clean: set[tuple[int, int]] = set()
+    for item in specs or []:
+        try:
+            mods, vk = int(item[0]) & 0x000F, int(item[1]) & 0xFF
+        except Exception:
+            continue
+        if vk and (mods or 0x70 <= vk <= 0x87):
+            clean.add((mods, vk))
+    _ALLOWED_HOTKEYS = frozenset(clean)
+
+
+def _modifiers_down_now() -> int:
+    try:
+        user32 = ctypes.windll.user32
+        def down(vk: int) -> bool:
+            return bool(user32.GetAsyncKeyState(vk) & 0x8000)
+        mask = 0
+        if down(0x11) or down(0xA2) or down(0xA3):
+            mask |= 0x0002
+        if down(0x12) or down(0xA4) or down(0xA5):
+            mask |= 0x0001
+        if down(0x10) or down(0xA0) or down(0xA1):
+            mask |= 0x0004
+        if down(0x5B) or down(0x5C):
+            mask |= 0x0008
+        return mask
+    except Exception:
+        return 0
+
+
+def _hotkey_event_allowed(vk: int, w_param: int) -> bool:
+    if vk in _HOTKEY_MODIFIER_VKS:
+        return True  # let modifier press/release pass so shortcuts can't get stuck
+    is_up = w_param in (0x0101, 0x0105)  # WM_KEYUP / WM_SYSKEYUP
+    mask = _modifiers_down_now()
+    for mods, hotkey_vk in _ALLOWED_HOTKEYS:
+        if hotkey_vk != vk:
+            continue
+        if is_up or (mask & mods) == mods:
+            return True
+    return False
+
+
 class PhysicalInputGuard:
     """Low-level hooks that let AI actions run without the user's mouse/keyboard interleaving."""
 
@@ -227,14 +321,10 @@ class PhysicalInputGuard:
             data = ctypes.cast(l_param, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
             if not (data.flags & LLKHF_INJECTED):
                 # While an AI keyboard lease is active, still let the user type into
-                # SkyDive's own floating input / main window, and let the global
-                # Ctrl+Alt+Space hotkey through so it can always summon input and
-                # abort the AI action. Other physical keys stay blocked as before.
+                # SkyDive's own windows and let the user's configured global shortcuts
+                # through so PTT/mic/text/resume always work.
                 try:
-                    hotkey_down = int(data.vkCode) == 0x20 and bool(
-                        user32.GetAsyncKeyState(0x11) & 0x8000
-                        and user32.GetAsyncKeyState(0x12) & 0x8000
-                    )
+                    hotkey_down = _hotkey_event_allowed(int(data.vkCode), int(w_param))
                 except Exception:
                     hotkey_down = False
                 if _foreground_is_ours() or hotkey_down:
@@ -895,7 +985,7 @@ class ScreenController:
         step_delay = actual_ms / 1000.0 / n_steps
         down, up = BUTTON_FLAGS["left"]
         if _point_is_own_window(global_pts[0][0], global_pts[0][1]):
-            raise ScreenError("绘制起点被 SkyDive 自己的窗口（如悬浮文字输入条/主窗口）覆盖，我绝不会去点它或关闭它。请先收起自己的窗口或让用户移开，再切换到目标画布。")
+            raise ScreenError("绘制起点位于 SkyDive 的悬浮文字输入条上，不能操作输入条。请先按 Esc 收起输入条，或改到目标画布上绘制。")
         action_epoch = self._current_action_epoch()
         saved_clip = _get_cursor_clip()
         aborted = False
@@ -1004,7 +1094,7 @@ class ScreenController:
                 clicks = max(1, min(int(args.get("clicks") or 1), 3))
                 gx, gy = self._global_point(x, y, mon)
                 if _point_is_own_window(gx, gy):
-                    return {"ok": False, "error": "目标位置被 SkyDive 自己的窗口（如悬浮文字输入条/主窗口）覆盖，不能点击自己的界面。请不要关闭或操作输入条；先让用户移开/收起 SkyDive 自己的窗口。"}
+                    return {"ok": False, "error": "目标位置是 SkyDive 的悬浮文字输入条，不能点击它；主窗口/控制台可以操作。请等用户输入完或按 Esc 收起输入条后再试。"}
                 down, up = BUTTON_FLAGS[button]
                 with self._input_lock, self.guard.mouse_lease():
                     original = cursor_position()
@@ -1040,7 +1130,7 @@ class ScreenController:
                 gtx, gty = self._global_point(tx, ty, mon)
                 down, up = BUTTON_FLAGS[button]
                 if _point_is_own_window(gfx, gfy):
-                    raise ScreenError("拖动起点被 SkyDive 自己的窗口（如悬浮文字输入条/主窗口）覆盖，我绝不会去点它或关闭它。请先收起自己的窗口或让用户移开。")
+                    raise ScreenError("拖动起点位于 SkyDive 的悬浮文字输入条上，不能操作输入条。请先按 Esc 收起输入条。")
                 action_epoch = self._current_action_epoch()
                 steps = max(8, min(45, duration // 15))
                 aborted = False
@@ -1123,7 +1213,7 @@ class ScreenController:
                 amount = max(1, min(int(args.get("amount") or 3), 20))
                 gx, gy = self._global_point(x, y, mon)
                 if _point_is_own_window(gx, gy):
-                    return {"ok": False, "error": "滚动目标被 SkyDive 自己的窗口（如悬浮文字输入条/主窗口）覆盖，不能滚动自己的界面。"}
+                    return {"ok": False, "error": "滚动目标位于 SkyDive 的悬浮文字输入条上，不能滚动它；主窗口/控制台可以操作。"}
                 with self._input_lock, self.guard.mouse_lease():
                     original = cursor_position()
                     try:
@@ -1144,12 +1234,12 @@ class ScreenController:
                     raise ScreenError("text 不能为空。")
                 if len(text) > 4000:
                     raise ScreenError("单次输入文本过长（最多 4000 字符）。")
-                if _foreground_is_ours():
-                    return {"ok": False, "error": "当前前台是 SkyDive 自己的窗口（如悬浮文字输入条/主窗口），不能向自己自动输入。请让用户先完成输入，或点击目标输入框使其成为前台后再试。"}
+                if _foreground_is_own_input():
+                    return {"ok": False, "error": "当前前台是 SkyDive 的悬浮文字输入条，不能向输入条自动输入。请让用户先完成输入，或点击其它窗口后再试。"}
                 action_epoch = self._current_action_epoch()
 
                 def should_abort() -> bool:
-                    return self._current_action_epoch() != action_epoch or _foreground_is_ours()
+                    return self._current_action_epoch() != action_epoch or _foreground_is_own_input()
 
                 try:
                     with self._input_lock, self.guard.keyboard_lease():
@@ -1166,12 +1256,12 @@ class ScreenController:
                         "message": "文字已输入到当前焦点控件。"}
             if name == "keyboard_press":
                 combo = str(args.get("keys") or "")
-                if _foreground_is_ours():
-                    return {"ok": False, "error": "当前前台是 SkyDive 自己的窗口（如悬浮文字输入条/主窗口），不能向自己发送按键。请先让用户完成输入，或点击目标窗口使其成为前台后再试。"}
+                if _foreground_is_own_input():
+                    return {"ok": False, "error": "当前前台是 SkyDive 的悬浮文字输入条，不能向输入条发送按键。请让用户先完成输入，或点击目标窗口使其成为前台后再试。"}
                 action_epoch = self._current_action_epoch()
 
                 def should_abort() -> bool:
-                    return self._current_action_epoch() != action_epoch or _foreground_is_ours()
+                    return self._current_action_epoch() != action_epoch or _foreground_is_own_input()
 
                 try:
                     with self._input_lock, self.guard.keyboard_lease():

@@ -27,6 +27,34 @@ def test_screen_requires_user_permissions():
     assert c.allow_input is False
 
 
+def test_only_floating_input_stays_protected_from_ai_but_main_console_is_allowed(monkeypatch):
+    import app.screen as screen_mod
+    assert screen_mod._is_protected_own_window("SkyDive 文字输入", 100, own_pid=100) is True
+    assert screen_mod._is_protected_own_window("SkyDive DeepSeek", 100, own_pid=100) is False
+    assert screen_mod._is_protected_own_window("SkyDive 设置", 100, own_pid=100) is False
+    assert screen_mod._is_protected_own_window("SkyDive 文字输入", 101, own_pid=100) is False
+    # UIA's own-process filter must skip only the floating input, not the console.
+    from pathlib import Path
+    uia_src = (Path(screen_mod.__file__).resolve().parents[1] / "app" / "uia.py").read_text(encoding="utf-8")
+    assert 'ctrl.Name).strip() == "SkyDive 文字输入"' in uia_src
+
+
+def test_custom_hotkeys_are_allowed_through_ai_keyboard_guard(monkeypatch):
+    import app.screen as screen_mod
+    from desktop.hotkeys import parse_hotkey
+    monkeypatch.setattr(screen_mod, "_modifiers_down_now", lambda: 0x0001 | 0x0002)
+    screen_mod.set_allowed_hotkeys([parse_hotkey("Ctrl+Alt+V"), parse_hotkey("F8")])
+    assert screen_mod._hotkey_event_allowed(ord("V"), 0x0100) is True
+    assert screen_mod._hotkey_event_allowed(ord("V"), 0x0101) is True   # key-up always passes
+    assert screen_mod._hotkey_event_allowed(0x77, 0x0100) is True        # F8 (no modifiers)
+    assert screen_mod._hotkey_event_allowed(ord("A"), 0x0100) is False
+    monkeypatch.setattr(screen_mod, "_modifiers_down_now", lambda: 0)
+    assert screen_mod._hotkey_event_allowed(ord("V"), 0x0100) is False
+    assert screen_mod._hotkey_event_allowed(0x11, 0x0100) is True        # modifier keys pass
+    # Restore the historical default so later tests in this process are unaffected.
+    screen_mod.set_allowed_hotkeys([(0x0001 | 0x0002, 0x20)])
+
+
 def test_screen_rejects_bad_coordinates_without_acting():
     c = ScreenController()
     c.shared = True

@@ -46,6 +46,10 @@ class Settings:
     sample_rate: int = 16000
     # Use the DeepSeek file-ASR endpoint as an optional accuracy refiner.
     deepseek_asr_refine: bool = os.getenv("SKYDIVE_DEEPSEEK_ASR_REFINE", "1") in {"1", "true", "True"}
+    # Let a fast DeepSeek call decide whether a voice transcript is a command for the
+    # assistant or background chatter/music/noise, and extract the command from mixed
+    # speech before anything reaches the main conversation. Set to 0 to disable.
+    voice_intent_gate: bool = os.getenv("SKYDIVE_VOICE_INTENT_GATE", "1").strip().lower() not in {"0", "false", "off", "no"}
 
 
 settings = Settings()
