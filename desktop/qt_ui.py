@@ -42,6 +42,7 @@ from desktop.hotkeys import (ACTIONS, DEFAULT_HOTKEYS, normalize_hotkey, parse_h
                              sanitize_hotkeys)
 from desktop.preferences import (CAPTION_POSITION_CHOICES, DesktopPreferences,  # noqa: E402
                                   sanitize_caption_position)
+from app import diagnostics as diag  # noqa: E402
 
 BG = "#070813"
 ACCENT = "#a88bff"
@@ -1905,6 +1906,127 @@ class ShortcutsWindow(QWidget):
         self.app.set_hotkey_capture(False)
 
 
+class DiagnosticsWindow(QWidget):
+    """Local diagnostic log controls: open folder / copy recent / export ZIP."""
+
+    def __init__(self, app: "SkyDiveWindow") -> None:
+        super().__init__(None, Qt.FramelessWindowHint | Qt.Window)
+        self.app = app
+        self._updating = False
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setWindowTitle("SkyDive 诊断日志")
+        self.setWindowIcon(QIcon(str(ROOT / "assets" / "skydive.ico")))
+        self.setFixedSize(640, 470)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 14, 14, 14)
+        self.stage = StageFrame()
+        outer.addWidget(self.stage)
+        root = QVBoxLayout(self.stage)
+        root.setContentsMargins(22, 16, 22, 18)
+        root.setSpacing(10)
+
+        head = QHBoxLayout()
+        title = QLabel("诊断日志")
+        title.setStyleSheet("color:#f0edff; font-size:20px; font-weight:700;")
+        head.addWidget(title)
+        head.addStretch(1)
+        head.addWidget(_icon_button("✕", "关闭诊断日志", self.hide))
+        root.addLayout(head)
+
+        intro = QLabel("日志只保存在本机，不会自动上传。它帮助定位“语音打断没反应、AI 说不能操作自己窗口”等问题。"
+                       "不记录 API Key、音频样本、截图或剪贴板内容。")
+        intro.setWordWrap(True)
+        intro.setStyleSheet("color:#9a9fc8; font-size:12px;")
+        root.addWidget(intro)
+
+        self.path_label = QLabel("")
+        self.path_label.setWordWrap(True)
+        self.path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.path_label.setStyleSheet("color:#b6c3ff; font-size:11px; background:rgba(120,140,255,22); "
+                                      "border:1px solid rgba(160,180,255,40); border-radius:10px; padding:8px;")
+        root.addWidget(self.path_label)
+
+        self.transcript_chk = QCheckBox("在本机诊断日志中记录识别文字/命令（用于排查命令与闲话判断）")
+        self.transcript_chk.setToolTip("关闭后诊断日志不写转写文本和提取出的命令；语音仍正常工作。")
+        self.transcript_chk.toggled.connect(self._on_transcript_toggle)
+        root.addWidget(self.transcript_chk)
+
+        hint = QLabel("会记录：麦克风/AI 是否正在说话、VAD/回声探针是否启动、本地 ASR 结果（若上方开启）、DeepSeek 命令判断、"
+                      "工具调用与结果、自身窗口保护/窗口命令。日志按大小轮转（约 2MB×5）。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#8689b2; font-size:11px;")
+        root.addWidget(hint)
+
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        self.status.setStyleSheet("color:#9ad8b0; font-size:11px;")
+        root.addWidget(self.status)
+        root.addStretch(1)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        open_btn = GlowButton("打开日志文件夹", kind="ghost", small=True)
+        open_btn.clicked.connect(self.open_folder)
+        buttons.addWidget(open_btn)
+        copy_btn = GlowButton("复制最近日志", kind="ghost", small=True)
+        copy_btn.clicked.connect(self.copy_recent)
+        buttons.addWidget(copy_btn)
+        export_btn = GlowButton("导出诊断包…", kind="accent", small=True)
+        export_btn.clicked.connect(self.export_zip)
+        buttons.addWidget(export_btn)
+        buttons.addStretch(1)
+        close_btn = GlowButton("关闭", kind="ghost", small=True)
+        close_btn.clicked.connect(self.hide)
+        buttons.addWidget(close_btn)
+        root.addLayout(buttons)
+
+    def sync_from_app(self) -> None:
+        self._updating = True
+        try:
+            self.transcript_chk.setChecked(bool(self.app.diagnostic_transcripts))
+        finally:
+            self._updating = False
+        self.path_label.setText("日志位置：%s" % diag.LOG_DIR)
+        self.status.setText("")
+
+    def _on_transcript_toggle(self, checked: bool) -> None:
+        if not self._updating:
+            self.app.set_diagnostic_transcripts(bool(checked))
+            self.status.setText("已保存：识别文字记录 = %s" % ("开启" if checked else "关闭"))
+
+    def _ensure_logs(self) -> None:
+        try:
+            diag.log_dir()
+        except Exception:
+            pass
+
+    def open_folder(self) -> None:
+        self._ensure_logs()
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(diag.LOG_DIR)))
+        self.status.setText("已打开日志文件夹：%s" % diag.LOG_DIR)
+
+    def copy_recent(self) -> None:
+        text = diag.recent_text(200)
+        if not text:
+            self.status.setText("还没有诊断日志。先复现一次问题再复制。")
+            return
+        QGuiApplication.clipboard().setText(text)
+        self.status.setText("已复制最近 %d 行诊断日志到剪贴板（请自行粘贴发送）。" % len(text.splitlines()))
+
+    def export_zip(self) -> None:
+        self._ensure_logs()
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        default = str(Path.home() / ("SkyDive-diagnostics-%s.zip" % stamp))
+        path, _ = QFileDialog.getSaveFileName(self, "导出 SkyDive 诊断包", default, "ZIP 文件 (*.zip)")
+        if not path:
+            return
+        try:
+            out = diag.export_bundle(path, prefs=dict(self.app.prefs.data))
+            self.status.setText("诊断包已导出：%s" % out)
+        except Exception as exc:
+            self.status.setText("导出失败：%s: %s" % (type(exc).__name__, exc))
+
+
 class SettingsWindow(QWidget):
     def __init__(self, app: "SkyDiveWindow") -> None:
         super().__init__(None, Qt.FramelessWindowHint | Qt.Window)
@@ -1943,6 +2065,9 @@ class SettingsWindow(QWidget):
         self.shortcuts_btn = GlowButton("快捷键", kind="ghost", small=True)
         self.shortcuts_btn.clicked.connect(self.app.open_shortcuts)
         head.addWidget(self.shortcuts_btn)
+        self.diag_btn = GlowButton("诊断", kind="ghost", small=True)
+        self.diag_btn.clicked.connect(self.app.open_diagnostics)
+        head.addWidget(self.diag_btn)
         close_btn = _icon_button("✕", "关闭设置", self.app.close_settings)
         head.addWidget(close_btn)
         root.addLayout(head)
@@ -2163,6 +2288,11 @@ class SkyDiveWindow(QWidget):
         super().__init__(None, Qt.FramelessWindowHint | Qt.Window)
         self.log = logging.getLogger("skydive.desktop")
         self.prefs = DesktopPreferences()
+        self.diagnostic_transcripts = bool(self.prefs.get("diagnostic_transcripts", True))
+        try:
+            diag.set_transcripts_enabled(self.diagnostic_transcripts)
+        except Exception:
+            pass
         self.hotkeys: dict[str, str] = sanitize_hotkeys(self.prefs.get("hotkeys"))
         self.caption_position = sanitize_caption_position(self.prefs.get("caption_position"))
         self._hotkey_capture = False
@@ -2221,6 +2351,7 @@ class SkyDiveWindow(QWidget):
         self.skills_window: SkillsWindow | None = None
         self.api_window: ApiSettingsWindow | None = None
         self.shortcuts_window: ShortcutsWindow | None = None
+        self.diagnostics_window: DiagnosticsWindow | None = None
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(self._hide_toast)
@@ -2242,6 +2373,11 @@ class SkyDiveWindow(QWidget):
         self._place_center()
         self._set_state("idle")
         self._show_loading_pill()
+        try:
+            diag.log_event("app", "started", version=diag.APP_VERSION,
+                           preferences=dict(self.prefs.data))
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ building
     def _build_ui(self) -> None:
@@ -2513,11 +2649,13 @@ class SkyDiveWindow(QWidget):
         self.wake_required = bool(value)
         self.prefs.update(wake_required=bool(value))
         self.backend.post({"type": "set_wake_required", "value": bool(value)})
+        diag.log_event("settings", "wake_required", value=bool(value))
 
     def on_barge_changed(self, value: bool) -> None:
         self.barge_in_voice = bool(value)
         self.prefs.update(barge_in_voice=bool(value))
         self.backend.post({"type": "set_barge_in_voice", "value": bool(value)})
+        diag.log_event("settings", "barge_in_voice", value=bool(value))
 
     def remember_mic_device(self, index: int, name: str) -> None:
         self.prefs.update(mic_device_name=str(name)[:240], mic_device_index=int(index))
@@ -2698,6 +2836,27 @@ class SkyDiveWindow(QWidget):
         if self.skills_window is not None:
             self.skills_window.hide()
 
+    def open_diagnostics(self) -> None:
+        if self.diagnostics_window is None:
+            self.diagnostics_window = DiagnosticsWindow(self)
+        w = self.diagnostics_window
+        w.sync_from_app()
+        g = self.geometry()
+        w.move(g.x() + (g.width() - w.width()) // 2, g.y() + (g.height() - w.height()) // 2)
+        w.show()
+        w.raise_()
+        w.activateWindow()
+
+    def close_diagnostics(self) -> None:
+        if self.diagnostics_window is not None:
+            self.diagnostics_window.hide()
+
+    def set_diagnostic_transcripts(self, value: bool) -> None:
+        self.diagnostic_transcripts = bool(value)
+        self.prefs.update(diagnostic_transcripts=bool(value))
+        diag.set_transcripts_enabled(bool(value))
+        diag.log_event("settings", "diagnostic_transcripts", value=bool(value))
+
     def _sync_settings_level(self, level: float, active: bool = False) -> None:
         sw = self.settings_window
         if sw is not None:
@@ -2788,15 +2947,39 @@ class SkyDiveWindow(QWidget):
     def _handle_event(self, ev: dict) -> None:
         t = ev.get("type")
         sw = self.settings_window
+        if t == "error":
+            try:
+                diag.log_event("error", "event", scope=ev.get("scope"),
+                               message=str(ev.get("message") or "")[:400])
+            except Exception:
+                pass
         try:
             self.transcript_window.on_event(ev)
         except Exception:
             pass
         if t == "loading":
             self._show_loading_pill()
+        elif t == "window_command":
+            action = str(ev.get("action") or "")
+            diag.log_event("window", "command", action=action)
+            if action == "minimize":
+                self.showMinimized()
+            elif action == "hide_to_tray":
+                self.hide_to_background()
+            elif action == "restore":
+                self.show_from_background()
         elif t == "ready":
             self.ready = True
             self.info = ev
+            try:
+                diag.log_event("app", "ready", model=ev.get("model"),
+                               asr_loaded=ev.get("asr_loaded"), tts_loaded=ev.get("tts_loaded"),
+                               vad_loaded=ev.get("vad_loaded"), mic_on=bool(ev.get("mic_on")),
+                               wake_required=bool(ev.get("wake_required")),
+                               barge_in_voice=bool(ev.get("barge_in_voice")),
+                               screen=ev.get("screen"))
+            except Exception:
+                pass
             self.wake_required = bool(ev.get("wake_required", False))
             self.barge_in_voice = bool(ev.get("barge_in_voice", False))
             self._sync_settings()
@@ -3135,7 +3318,8 @@ class SkyDiveWindow(QWidget):
         """X / Alt+F4 hides all SkyDive UI but keeps the backend and tray alive."""
         if getattr(self, "_closing", False):
             return
-        for attr in ("settings_window", "skills_window", "shortcuts_window", "api_window", "input_window"):
+        for attr in ("settings_window", "skills_window", "shortcuts_window", "api_window",
+                     "diagnostics_window", "input_window"):
             win = getattr(self, attr, None)
             if win is not None:
                 try:
@@ -3201,6 +3385,11 @@ class SkyDiveWindow(QWidget):
         if self.settings_window is not None:
             try:
                 self.settings_window.close()
+            except Exception:
+                pass
+        if self.diagnostics_window is not None:
+            try:
+                self.diagnostics_window.close()
             except Exception:
                 pass
         if self.skills_window is not None:

@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Awaitable, Callable
 
 from .config import settings
+from . import diagnostics as diag
 from .deepseek import DeepSeekClient
 from .screen import SCREEN_TOOL_NAMES, SCREEN_TOOLS, ScreenController
 from .skills import (CATALOG_PREFIX, SKILL_TOOLS, get_skill_instructions, read_skill_file,
@@ -25,6 +26,26 @@ CLAUSE_ENDS = set("，,、：:")
 # assistant randomly stopping halfway. Keep a generous budget and, if it is
 # ever exhausted, ask the model for an honest progress summary (never silent).
 MAX_TOOL_ROUNDS = 80
+
+# Explicit, safe control of SkyDive's own main window.  Unlike generic mouse
+# control this never touches the protected floating text input, and it does not
+# require the user to open the own-window mouse click permission.
+WINDOW_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "skydive_window",
+            "description": "控制 SkyDive 自己的主窗口：minimize（最小化到任务栏）、hide_to_tray（隐藏到系统托盘，等同点右上角✕）、restore（恢复/重新显示主窗口）。仅当用户明确要求操作 SkyDive 自己的窗口（如“最小化 SkyDive / 把这个页面收起来 / 关闭 SkyDive 窗口 / 恢复 SkyDive”）时调用。只改变窗口显示，不会退出程序、不会停止麦克风/语音/后台任务，也不会操作悬浮文字输入条。不要用它操作其它程序；其它程序窗口仍用鼠标/键盘或 UIA 工具。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["minimize", "hide_to_tray", "restore"]}
+                },
+                "required": ["action"],
+            },
+        },
+    },
+]
 
 
 def _assistant_prompt() -> str:
@@ -48,7 +69,8 @@ def _assistant_prompt() -> str:
         "6. 只有用户明确说想体验演示、测试“边说边做”时，才调用 start_demo_task；不要用演示任务冒充真实电脑操作。\n"
         "7. 用户只说“嗯”“对”“好”等简短回应且没有新需求时，简短回应即可，不要长篇大论。\n"
         "8. Windows 控件精准定位：需要找按钮、输入框、复选框、菜单/列表项时，优先用 uia_find（可按名称/类型/窗口搜索，返回 ref 和可用 patterns），再用 uia_act(ref, action) 操作；按钮优先 invoke、输入框用 set_value、复选/单选/下拉用 toggle/select/expand，没有这些模式时才 click。uia_find/uia_act 返回的 toggle_state（on/off）或 selected（true/false）表示当前是否选中；选择画图工具后必须在下一步前重新 uia_find 或用 uia_act 的 state 确认目标工具为 on/selected=true，off/false 就是没选对，要先纠正。Windows 11 任务栏图标（开始菜单/固定应用/托盘）只有 legacy/scroll_item 等模式，LegacyIAccessible 的 invoke 不生效，必须用 action=\"click\"（uia_find 的 center 就是准确屏幕坐标）。UIA 返回空或目标在画布/游戏/自绘界面时，再用截图+鼠标坐标工具。每次操作后用 uia_find 或新截图核对，不要仅凭调用成功断言效果。画圆、椭圆、弧线或光滑曲线时用 mouse_draw（shape=circle/ellipse/points，支持连续平滑曲线），不要用多段 mouse_drag 直线去拼圆；画之前确认画图软件选中的是画笔/铅笔等自由绘制工具，画完看新截图核对。系统每条助手回复只执行第一个工具调用，同回复里其余工具调用会返回 deferred=true 未执行——每次只调用一个操作，等结果和最新截图回来再决定下一步。选择工具/控件后必须先核验再继续：完成一步后核对上一个结果；如果工具没选对、操作无效或结果 ok=false，先纠正（如重新选工具）或询问用户，绝不能假装成功或盲目继续下一步。左右方向以坐标为准：x 向右增大，同一排两个箭头/按钮中 x 小的是左、x 大的是右；不要凭名字或感觉猜，必要时用 uia_find 的 center 或截图确认，仍不确定就问用户。绝不能点击/关闭 SkyDive 自己的悬浮文字输入条。默认情况下，任何落在 SkyDive 自己窗口上的鼠标操作都被视为“挡住了目标”并会被拒绝——如果工具返回这种遮挡错误，说明 SkyDive 窗口正好遮住了你要操作的其他程序，请让用户最小化/移开 SkyDive 窗口或改做别的，绝不要改用 allow_own_window=true 绕过。只有用户明确要求操作 SkyDive 自己的主窗口/控制台（例如“点一下 SkyDive 里的继续按钮”并确认）时，才可以在 mouse_click/mouse_drag/mouse_draw/mouse_scroll 里传 allow_own_window=true；此时用最新截图坐标，不要猜。uia_find 不返回 SkyDive 自己的窗口，操作自己的控制台只能用截图坐标 + allow_own_window=true。用户使用悬浮输入条时 AI 会被临时暂停，输入条隐藏且未发送会自动继续原任务，发送文字则新命令替换旧任务；若目标被输入条挡住，等用户收起或改做别的，不要动输入条。\n"
-        "9. 语音转写会先经过 DeepSeek 的语音命令判别：纯闲聊、背景聊天、音乐歌词或噪声不会发给你；混合语音只会把提取出的用户命令交给你。不要因为转写里带杂音就拒绝执行有效命令，也不要假设没收到语音是听漏了。 用户说话（自动监听或按住说话）不会暂停/取消你正在执行的鼠标或屏幕操作；只有最终判定为命令后系统才会切换任务，请继续当前操作。只有悬浮文字输入框聚焦/打字时才会临时暂停，隐藏未发送会自动继续。"
+        "9. 语音转写会先经过 DeepSeek 的语音命令判别：纯闲聊、背景聊天、音乐歌词或噪声不会发给你；混合语音只会把提取出的用户命令交给你。不要因为转写里带杂音就拒绝执行有效命令，也不要假设没收到语音是听漏了。 用户说话（自动监听或按住说话）不会暂停/取消你正在执行的鼠标或屏幕操作；只有最终判定为命令后系统才会切换任务，请继续当前操作。只有悬浮文字输入框聚焦/打字时才会临时暂停，隐藏未发送会自动继续。\n"
+        "10. 用户明确要求“把 SkyDive 窗口最小化 / 把这个页面收起来 / 隐藏 SkyDive / 恢复 SkyDive 窗口 / 关闭 SkyDive 窗口”等自己的窗口操作时，直接调用 skydive_window(action=\"minimize\"|\"hide_to_tray\"|\"restore\")，绝不要回答“我不能操作自己的窗口”。用户说“关闭/关掉当前页面”用 hide_to_tray；说“最小化/收起”用 minimize；说“恢复/重新出现”用 restore。该工具只改变窗口显示，不退出程序、不停止语音/麦克风/后台任务，也不会碰悬浮文字输入条。"
     )
 
 
@@ -483,6 +505,17 @@ class Session:
             return get_skill_instructions(str(arguments.get("name") or ""))
         if name == "read_skill_file":
             return read_skill_file(str(arguments.get("name") or ""), str(arguments.get("file_path") or ""))
+        if name == "skydive_window":
+            action = str(arguments.get("action") or "").strip()
+            if action not in {"minimize", "hide_to_tray", "restore"}:
+                return {"ok": False, "error": "skydive_window 的 action 必须是 minimize、hide_to_tray 或 restore。"}
+            await self._safe_send({"type": "window_command", "action": action})
+            labels = {
+                "minimize": "已把 SkyDive 主窗口最小化到任务栏；程序和语音仍在后台运行。",
+                "hide_to_tray": "已把 SkyDive 主窗口隐藏到系统托盘；程序和语音仍在后台运行，点托盘图标可恢复。",
+                "restore": "已恢复显示 SkyDive 主窗口。",
+            }
+            return {"ok": True, "action": action, "message": labels[action]}
         if name in SCREEN_TOOL_NAMES:
             if name == "wait":
                 try:
@@ -583,7 +616,7 @@ class Session:
         appended = False
         done: dict | None = None
         try:
-            tools_payload = (TOOLS + SCREEN_TOOLS + SKILL_TOOLS) if allow_tools else []
+            tools_payload = (TOOLS + WINDOW_TOOLS + SCREEN_TOOLS + SKILL_TOOLS) if allow_tools else []
             async for ev in self.deepseek.stream_round(self.messages, tools=tools_payload or None):
                 if self._closed or turn_id != self._turn_id:
                     raise asyncio.CancelledError()
@@ -649,10 +682,16 @@ class Session:
                     continue
                 await self._wait_if_paused()
                 await self._safe_send({"type": "tool_call", "id": tc.get("id"), "name": name, "arguments": args})
+                diag.log_event("tool", "call", name=name, arguments=args, turn_id=turn_id)
                 try:
                     result = await self.execute_tool(name, args)
                 except Exception as exc:
                     result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                if isinstance(result, dict):
+                    diag.log_event("tool", "result", name=name, ok=bool(result.get("ok")),
+                                   error=str(result.get("error") or "")[:400],
+                                   message=str(result.get("message") or "")[:250],
+                                   deferred=bool(result.get("deferred")))
                 self.messages.append(
                     {"role": "tool", "tool_call_id": tc.get("id", ""), "content": json.dumps(result, ensure_ascii=False)}
                 )

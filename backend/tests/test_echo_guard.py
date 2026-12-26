@@ -132,6 +132,45 @@ async def test_vad_during_tts_playback_starts_probe_not_immediate_cancel():
     assert b._barge_probe_active is True and len(b._barge_probe_pcm) > 0
 
 
+async def test_periodic_probe_starts_when_vad_stays_true_from_own_tts():
+    class FakeVAD:
+        speech = True
+
+        def accept_waveform(self, window):
+            pass
+
+        def is_speech_detected(self):
+            return self.speech
+
+        def reset(self):
+            pass
+
+    class FakePlayer:
+        def is_playing(self):
+            return True
+
+    b = DesktopBackend()
+    b.vad = FakeVAD()
+    b.ready = True
+    b.barge_in_voice = True
+    b.player = FakePlayer()
+    started = []
+
+    def fake_start(periodic=False):
+        started.append(bool(periodic))
+        b._barge_probe_active = True
+
+    b._start_barge_probe = fake_start
+    frame = np.full(320, 0.1, dtype=np.float32)
+    # First windows: VAD already true from our own TTS, so there is no new rising edge.
+    b._vad_last = True
+    b._vad_prev = True
+    b._barge_probe_cooldown_until = 0.0
+    await b._process_frame(frame)
+    await b._process_frame(frame)
+    assert started == [True]
+
+
 async def test_speech_capture_pauses_playing_tts_and_resumes_when_not_command():
     class FakePlayer:
         def __init__(self):

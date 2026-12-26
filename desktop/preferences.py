@@ -28,8 +28,10 @@ DEFAULTS: dict[str, Any] = {
     "mic_device_index": None,
     "hotkeys": dict(DEFAULT_HOTKEYS),
     "caption_position": "bottom_center",
+    "diagnostic_transcripts": True,
 }
-_BOOL_KEYS = ("mic_on", "wake_required", "barge_in_voice", "screen_shared", "allow_input")
+_BOOL_KEYS = ("mic_on", "wake_required", "barge_in_voice", "screen_shared", "allow_input",
+              "diagnostic_transcripts")
 CAPTION_POSITION_CHOICES: list[tuple[str, str]] = [
     ("bottom_center", "底部居中（默认）"),
     ("top_center", "顶部居中"),

@@ -28,6 +28,7 @@ if str(BACKEND) not in sys.path:
 
 from app.asr import LocalASR, pcm16_to_wav  # noqa: E402
 from app.config import get_api_config, settings  # noqa: E402
+from app import diagnostics as diag  # noqa: E402
 from app.screen import ScreenController  # noqa: E402
 from app.session import Session  # noqa: E402
 from app.tasks import TaskManager  # noqa: E402
@@ -49,7 +50,7 @@ MIC_GAIN = 3.0  # raw PortAudio capture has no browser AGC; gentle fixed gain fo
 BARGE_PROBE_MAX_SECONDS = 1.6
 BARGE_PROBE_MIN_SECONDS = 0.14
 BARGE_PROBE_SILENCE_FRAMES = 6
-BARGE_PROBE_COOLDOWN_SECONDS = 0.9
+BARGE_PROBE_COOLDOWN_SECONDS = 0.5
 
 
 class DesktopBackend:
@@ -354,6 +355,7 @@ class DesktopBackend:
         input and wake-word gating are handled by callers before/after this gate.
         """
         if not bool(getattr(settings, "voice_intent_gate", True)):
+            diag.log_event("voice", "intent_judge", accepted=True, gate="disabled", text=text[:300])
             return True, text
         norm = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", text.lower())
         if not norm:
@@ -383,6 +385,11 @@ class DesktopBackend:
             "voice command judge accept=%s conf=%.2f reason=%s raw=%s command=%s",
             accepted, confidence, str(result.get("reason") or "")[:60],
             text[:64], command[:64],
+        )
+        diag.log_event(
+            "voice", "intent_judge", accepted=accepted, confidence=round(confidence, 3),
+            reason=str(result.get("reason") or "")[:200], text=text[:300],
+            command=command[:300], cached=False,
         )
         # Rejections stay cached briefly to stop repeated song/TV lines from calling
         # the API every few seconds; acceptances are cached only very briefly.
@@ -503,6 +510,7 @@ class DesktopBackend:
             )
             self.mic_on = True
             self.mic_stream.start()
+            diag.log_event("mic", "started", device=self._mic_device_name(), index=device_index)
             # reset VAD/utterance state
             self.noise_floor = 0.0012
             self.threshold = 0.003
@@ -566,6 +574,7 @@ class DesktopBackend:
         if self.session is not None:
             self.session.user_speaking = False
         self._emit({"type": "mic_state", "on": False, "device": self._mic_device_name(), "index": self.mic_device_index})
+        diag.log_event("mic", "stopped")
 
     async def _set_mic_device(self, index: int) -> None:
         was_on = self.mic_on
@@ -608,6 +617,9 @@ class DesktopBackend:
                     if not cur:
                         # ignore the tail of our own TTS that is still reverberating in the mic
                         self._post_playback_guard_until = time.perf_counter() + 0.28
+                    diag.log_event("tts", "playback", playing=cur,
+                                   speech_active=self.speech_active,
+                                   capture_paused_player=self._capture_paused_player)
                     self._emit({"type": "playing_state", "playing": cur, "speech_active": self.speech_active})
         except asyncio.CancelledError:
             raise
@@ -622,6 +634,10 @@ class DesktopBackend:
             tts_text = str(event.get("text") or "").strip()
             if tts_text:
                 self._recent_tts_chunks.append(tts_text)
+            diag.log_event("tts", "audio", text=tts_text[:300], sample_rate=sr,
+                           duration_ms=round(len(pcm) / 2 / sr * 1000),
+                           speech_active=self.speech_active,
+                           barge_probe=self._barge_probe_active)
             if self.player is not None:
                 self.player.enqueue(pcm)
                 if self.speech_active and not self._barge_probe_active:
@@ -722,9 +738,19 @@ class DesktopBackend:
                         or (not playing and now >= self._post_playback_guard_until)
                         or (playing and self.barge_in_voice and now >= self._post_playback_guard_until))
                     )
-                    if rising and self.ready and allowed:
+                    # Without headphones the VAD stays "speech" continuously because it
+                    # hears our own TTS; there is no new rising edge for the user's voice.
+                    # Therefore while playing we also sample short probes periodically
+                    # (guarded by the probe cooldown/echo checks) so a real command spoken
+                    # over external speakers can still be discovered and interrupt.
+                    periodic_probe = bool(
+                        playing and not self.ptt_pressed and self.barge_in_voice
+                        and self.ready and not self._finalize_tasks
+                        and speech_now and now >= self._barge_probe_cooldown_until
+                    )
+                    if (rising and self.ready and allowed) or periodic_probe:
                         if playing and not self.ptt_pressed:
-                            self._start_barge_probe()
+                            self._start_barge_probe(periodic=periodic_probe and not rising)
                         else:
                             await self._begin_speech()
             else:
@@ -753,9 +779,15 @@ class DesktopBackend:
                         self.speech_frames += 1
                     else:
                         self.speech_frames = 0
-                    if self.speech_frames >= SPEECH_TRIGGER_FRAMES + 2 and self.ready and allowed:
+                    periodic_probe = bool(
+                        playing and not self.ptt_pressed and self.barge_in_voice
+                        and self.ready and not self._finalize_tasks
+                        and loud and now >= self._barge_probe_cooldown_until
+                    )
+                    if ((self.speech_frames >= SPEECH_TRIGGER_FRAMES + 2 and self.ready and allowed)
+                            or periodic_probe):
                         if playing and not self.ptt_pressed:
-                            self._start_barge_probe()
+                            self._start_barge_probe(periodic=periodic_probe)
                         else:
                             await self._begin_speech()
             else:
@@ -800,6 +832,9 @@ class DesktopBackend:
         if self.player is not None and self.player.is_playing():
             self.player.pause()
             self._capture_paused_player = True
+        diag.log_event("voice", "speech_begin", ptt=bool(self.ptt_pressed),
+                       playing=bool(self.player.is_playing() if self.player is not None else False),
+                       capture_paused_player=self._capture_paused_player)
         if self.session is not None:
             # Speaking must not cancel or pause the AI. The current task keeps running
             # (mouse/TTS continue) until the final transcript is judged to be a real
@@ -818,7 +853,7 @@ class DesktopBackend:
         self._barge_probe_started = 0.0
         self._barge_probe_silence = 0
 
-    def _start_barge_probe(self) -> None:
+    def _start_barge_probe(self, periodic: bool = False) -> None:
         """Short ASR probe while TTS is playing (does not interrupt AI yet)."""
         if self._barge_probe_active:
             return
@@ -830,6 +865,9 @@ class DesktopBackend:
         self._barge_probe_started = now
         self._barge_probe_silence = 0
         self._barge_probe_cooldown_until = now + BARGE_PROBE_COOLDOWN_SECONDS
+        diag.log_event("voice", "probe_start", periodic=bool(periodic),
+                       playing=True, barge_in_voice=self.barge_in_voice,
+                       tts_chunks=len(self._recent_tts_chunks))
 
     async def _collect_barge_probe(self, frame: np.ndarray, speech_now: bool) -> None:
         if not self._barge_probe_active:
@@ -851,7 +889,10 @@ class DesktopBackend:
         self._reset_barge_probe()
         self._barge_probe_cooldown_until = time.perf_counter() + BARGE_PROBE_COOLDOWN_SECONDS
         duration = len(pcm) / 32000.0
+        diag.log_event("voice", "probe_end", duration_ms=round(duration * 1000),
+                       playing=bool(self.player.is_playing() if self.player is not None else False))
         if duration < BARGE_PROBE_MIN_SECONDS or self.asr is None:
+            diag.log_event("voice", "probe_ignored", reason="too_short_or_no_asr")
             return
         try:
             # Add a little silence so the offline model has a clean tail to finish.
@@ -860,11 +901,15 @@ class DesktopBackend:
             ) or "").strip()
         except Exception:
             log.exception("barge-probe decode failed")
+            diag.log_event("voice", "probe_error", stage="asr")
             return
+        diag.log_event("voice", "asr_candidate", text=candidate[:300])
         if not candidate or not is_meaningful_barge_in(candidate):
+            diag.log_event("voice", "probe_ignored", reason="empty_or_filler", text=candidate[:120])
             log.info("ignored non-meaningful barge probe: %s", candidate[:60])
             return
         if looks_like_echo(candidate, list(self._recent_tts_chunks)):
+            diag.log_event("voice", "probe_ignored", reason="echo", text=candidate[:120])
             log.info("ignored self-echo barge probe: %s", candidate[:60])
             return
         # The ASR text looks like real speech from the user (not our echo). Pause
@@ -872,9 +917,11 @@ class DesktopBackend:
         if self.player is not None and self.player.is_playing():
             self.player.pause()
             self._capture_paused_player = True
+        diag.log_event("voice", "tts_paused_for_judge", candidate=candidate[:120])
         accepted, command = await self._voice_resolve_command(candidate)
         if not accepted or not command.strip():
             self._resume_capture_paused_player()
+            diag.log_event("voice", "probe_ignored", reason="judge_rejected", text=candidate[:120])
             log.info("ignored non-command barge probe: %s", candidate[:60])
             return
         # Confirmed user command while TTS was playing: stop the speech/old turn and
@@ -891,6 +938,7 @@ class DesktopBackend:
             "final_text": candidate, "refine_ms": 0, "audio_ms": round(len(pcm) / 32),
         })
         self._emit({"type": "metrics", "metrics": dict(self.metrics)})
+        diag.log_event("voice", "barge_accepted", command=command[:300], candidate=candidate[:300])
         if self.session is not None:
             self.session.user_speaking = False
             await self.session.on_user_utterance(command)
@@ -980,6 +1028,8 @@ class DesktopBackend:
         self.metrics["audio_ms"] = audio_ms
         self.metrics["refine_ms"] = refine_ms
         self.metrics["asr_final_ms"] = (time.perf_counter() - ended) * 1000
+        diag.log_event("voice", "asr_final", text=text[:300], audio_ms=audio_ms,
+                       refine_ms=refine_ms, ptt=bool(ptt_utterance))
         ignored = bool(text.strip()) and self.wake_required and not ptt_utterance and not self._has_wake_word(text)
         if ignored:
             self._pending_audio_start = None
@@ -988,6 +1038,7 @@ class DesktopBackend:
             self._emit({"type": "metrics", "metrics": dict(self.metrics)})
             if self.session is not None:
                 self.session.user_speaking = False
+            diag.log_event("voice", "utterance_ignored", reason="wake_word", text=text[:200])
             log.info("ignored utterance without wake word (%d chars)", len(text))
             return
         # DeepSeek command-vs-chatter judgment for all voice transcripts (automatic
@@ -1005,6 +1056,7 @@ class DesktopBackend:
                 self._emit({"type": "metrics", "metrics": dict(self.metrics)})
                 if self.session is not None:
                     self.session.user_speaking = False
+                diag.log_event("voice", "utterance_ignored", reason="judge_rejected", text=text[:200])
                 log.info("ignored background/chatter voice (%d chars)", len(text))
                 return
             if command.strip() and command.strip() != text.strip():
@@ -1018,6 +1070,7 @@ class DesktopBackend:
         if self.session is not None:
             self.session.user_speaking = False
             if text.strip():
+                diag.log_event("voice", "command_final", text=text[:300])
                 if self.player is not None:
                     self.player.clear()
                 self._capture_paused_player = False
